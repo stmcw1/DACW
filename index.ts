@@ -860,6 +860,8 @@ export async function rollbackTask(
         await stateManager.update((s) => {
             s.rollback = record;
             s.status = 'NEED_HUMAN';
+            s.currentState = 'NEED_HUMAN';
+            s.phase = 'terminal';
             s.lastError = '已回滚，任务终止';
         });
     } catch (e: any) {

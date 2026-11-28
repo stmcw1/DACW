@@ -146,7 +146,7 @@ export function normalizeSandboxConfig(raw: unknown, warnings: string[], prefix:
     }
     return {
         mode: mode as SandboxMode,
-        image: image.trim(),
+        image: (image as string).trim(),
         memoryMb: positiveIntOr(input.memoryMb, DEFAULT_SANDBOX_CONFIG.memoryMb, warnings, prefix, 'memoryMb'),
         cpus: positiveNumberOr(input.cpus, DEFAULT_SANDBOX_CONFIG.cpus, warnings, prefix, 'cpus'),
         pidsLimit: positiveIntOr(input.pidsLimit, DEFAULT_SANDBOX_CONFIG.pidsLimit, warnings, prefix, 'pidsLimit'),
