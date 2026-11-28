@@ -1,18 +1,5 @@
 /**
- * Builds the loadable DSH Host plugin from the TypeScript sources.
- *
- * Why this exists: a DSH Host plugin must be plain ESM JavaScript. This package
- * deliberately keeps the TypeScript sources as the single source of truth and
- * produces `dist/` with Node's built-in type-stripping (`module.stripTypeScriptTypes`,
- * Node >= 22.13) instead of requiring a `typescript` dependency, so the plugin can be
- * built and installed offline from a bare workspace directory.
- *
- * Two transformations happen here:
- *   1. TypeScript types are erased (`mode: 'transform'`).
- *   2. Extensionless relative imports are rewritten to explicit `.js` specifiers,
- *      because Node's ESM resolver does not infer extensions.
- *
- * Run: node build.mjs
+ * 构建 DSH Host 插件：用 Node 内置类型擦除生成 dist/，并将无扩展名的相对 import 重写为 `.js`。
  */
 import { readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
@@ -22,12 +9,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = path.dirname(fileURLToPath(import.meta.url));
 const outDir = path.join(root, 'dist');
 
-/** Runtime modules, in no particular order. */
 const SOURCES = ['index.ts', 'runner.ts', 'sandbox.ts', 'secrets.ts', 'state_manager.ts', 'plugin.ts'];
 
 const RELATIVE_IMPORT = /((?:from|import)\s*\(?\s*['"])(\.{1,2}\/[^'"]+?)(['"]\s*\)?)/g;
 
-/** Append `.js` to extensionless relative specifiers so Node can resolve them. */
+/** 给无扩展名的相对 specifier 补 `.js`，否则 Node ESM 无法解析。 */
 export function rewriteRelativeImports(code) {
   return code.replace(RELATIVE_IMPORT, (match, head, specifier, tail) => {
     if (/\.(?:js|mjs|cjs|json)$/.test(specifier)) return match;
@@ -45,8 +31,7 @@ for (const file of SOURCES) {
   writeFileSync(path.join(outDir, file.replace(/\.ts$/, '.js')), output, 'utf8');
 }
 
-// Import the generated modules once so a broken build fails here instead of at
-// plugin activation time inside the Harness.
+// 生成后立即 import 一次：构建期暴露坏模块，而不是等到宿主激活时。
 const engine = await import(pathToFileURL(path.join(outDir, 'index.js')));
 const plugin = await import(pathToFileURL(path.join(outDir, 'plugin.js')));
 const secrets = await import(pathToFileURL(path.join(outDir, 'secrets.js')));

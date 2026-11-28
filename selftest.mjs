@@ -1,8 +1,5 @@
-// DACW 纯函数回归自测。
-//
+// DACW 纯函数回归自测：加载构建产物 dist/，对导出的纯函数跑回归向量（不执行工作流、不写文件系统、不调用模型）。
 // 运行：node build.mjs && node selftest.mjs
-// 原理：直接加载构建产物 dist/（插件运行时真正加载的代码），对导出的纯函数跑回归向量。
-//      不执行工作流、不写文件系统、不调用任何模型。
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -65,7 +62,6 @@ function throws(fn, hint = '') {
 
 const WS = 'E:\\virtual-ws';   // 仅做词法校验，不触 fs
 
-// ================= parseWriterDelta：输出协议 v2 =================
 t('v2 增量 + 空文件合法', () => eq(
     parseWriterDelta('{"changed":[{"file":"a.py","code":""}],"deleted":["old.js"]}'),
     { changed: [{ file: 'a.py', code: '' }], deleted: ['old.js'], legacyFull: false }));
@@ -88,7 +84,6 @@ t('changed 项 file 为空必须抛错', () => throws(() => parseWriterDelta('{"
 t('deleted 项非字符串必须抛错', () => throws(() => parseWriterDelta('{"changed":[],"deleted":[42]}')));
 t('超出注入上限必须抛错（含空 code）', () => throws(() => parseWriterDelta('{"changed":[{"file":"a.py","code":"12345"}],"deleted":[]}', 10)));
 
-// ================= mergeDelta：真实合并语义 =================
 t('增量：未提及的基线文件逐字节保留', () => {
     const base = new Map([['a.py', 'v1'], ['b.py', 'v1']]);
     const delta = parseWriterDelta('{"changed":[{"file":"a.py","code":"v2"}],"deleted":[]}');
@@ -128,7 +123,6 @@ t('合并后文件集为空必须抛错', () => throws(() => {
     mergeDelta(new Map([['a.py', 'v1']]), parseWriterDelta('{"changed":[],"deleted":["a.py"]}'), WS);
 }));
 
-// ================= 测试后对账：差异摘要（安全不变量 6） =================
 t('diffDigest：+ / - / ~ 三类差异，路径稳定排序且带原因', () => {
     const base = new Map([['a.js', 'h1'], ['b.js', 'h2'], ['gone.js', 'h3']]);
     const post = new Map([['a.js', 'h1'], ['b.js', 'CHANGED'], ['new.js', 'h4']]);
@@ -172,7 +166,6 @@ t('秘密扫描：五类凭据模式命中并返回人话类别（不含原文�
         ],
         deleted: [], legacyFull: false,
     }), { file: 'b.js', category: 'AWS Access Key' });
-    // 无命中返回 null
     eq(scanWriterOutputForSecrets(changed('const ok = 1;')), null);
 });
 t('运行机输出脱敏：五类凭据替换为 [REDACTED:<类别>] 且保留结构、可多命中', () => {
@@ -204,7 +197,6 @@ t('秘密扫描配置：默认开启，仅显式 false 关闭（引擎 + 插件�
     assert.ok(off.warnings.some((w) => w.includes('secretScanEnabled')), JSON.stringify(off.warnings));
 });
 
-// ================= parseReviewVerdict：裁决回归 =================
 t('verdict PASS', () => eq(parseReviewVerdict('{"verdict":"PASS"}'), { verdict: 'PASS', reasons: [] }));
 t('verdict REJECTED', () => eq(
     parseReviewVerdict('{"verdict":"REJECTED","reasons":["x"]}'),
@@ -214,7 +206,6 @@ t('小写 pass → null', () => eq(parseReviewVerdict('{"verdict":"pass"}'), nul
 t('双对象 → null', () => eq(parseReviewVerdict('{"verdict":"PASS"} {"verdict":"REJECTED"}'), null));
 t('空串 → null', () => eq(parseReviewVerdict(''), null));
 
-// ================= resolveEngineOptions：配置注入 =================
 t('引擎配置：缺省用默认值', () => eq(resolveEngineOptions(null), DEFAULT_ENGINE_OPTIONS));
 t('引擎配置：非法数值回退默认', () => {
     const resolved = resolveEngineOptions({ maxRounds: -1, chatMaxAttempts: 'x', stateDir: '' });
@@ -228,7 +219,6 @@ t('引擎配置：合法覆盖生效', () => {
     assert.equal(resolved.chatMaxAttempts, DEFAULT_ENGINE_OPTIONS.chatMaxAttempts);
 });
 
-// ================= normalizePluginConfig：Host 配置 =================
 t('插件配置：缺省用默认值', () => eq(normalizePluginConfig(undefined).config, DEFAULT_PLUGIN_CONFIG));
 t('插件配置：非法字段回退并告警', () => {
     const { config, warnings } = normalizePluginConfig({
@@ -265,7 +255,6 @@ t('插件配置：工具隔离默认开启，仅显式 false 关闭', () => {
     assert.equal(normalizePluginConfig({ enforceChildToolIsolation: 0 }).config.enforceChildToolIsolation, true);
 });
 
-// ================= 沙箱策略：测试执行位置（安全边界核心） =================
 t('沙箱配置：缺省用默认值（host，执行隔离默认关闭）', () => {
     eq(normalizeSandboxConfig(null, [], 'x'), DEFAULT_SANDBOX_CONFIG);
     assert.equal(DEFAULT_SANDBOX_CONFIG.mode, 'host');
@@ -359,7 +348,6 @@ t('插件配置：sandbox 默认 host（不告警）；显式 host 才告警并�
     assert.equal(normalizePluginConfig({ sandbox: { mode: 'auto' } }).sandboxExplicit, false);
 });
 
-// ================= isValidWorkspaceMarker：工作区标记必须校验内容 =================
 t('合法标记（当前 managedBy 或 0.1 时代旧值）通过', () => {
     assert.equal(isValidWorkspaceMarker(JSON.stringify({ managedBy: '@stmcw1/dacw', version: '1.0.0' })), true);
     // 旧包名 @local/dacw 写入的标记继续接受，避免升级后既有工作区失效
@@ -374,7 +362,6 @@ t('标记内容非法必须拒绝', () => {
     assert.equal(isValidWorkspaceMarker(JSON.stringify({ note: 'no owner' })), false);
 });
 
-// ================= extractTextBlocks：子代理结果取文本 =================
 t('文本块拼接并裁剪', () => {
     assert.equal(extractTextBlocks([
         { type: 'text', text: '  hello ' },
@@ -387,7 +374,6 @@ t('非数组/空输出 → 空串', () => {
     assert.equal(extractTextBlocks([]), '');
 });
 
-// ================= 模型配置解析：读取/使用 DSH 已配置模型 =================
 t('模型解析：null/inherit → 继承父会话路由', () => {
     eq(parseModelSpec(null), { mode: 'inherit' });
     eq(parseModelSpec('inherit'), { mode: 'inherit' });
@@ -468,7 +454,6 @@ t('引擎配置：roleModels 合法传入，非法忽略', () => {
     assert.equal(resolveEngineOptions(null).roleModels, null);
 });
 
-// ================= buildActivationSpec：子代理会话契约 =================
 const parent = { id: 'parent-1' };
 const signal = { aborted: false };
 
@@ -511,7 +496,6 @@ t('spec：模型 reasoningEffort 透传到 agentOptions', () => {
     eq(spec.agentOptions, { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' });
 });
 
-// ================= prepareWorkspace：工作区安全闸门（临时目录，不触碰用户数据） =================
 async function ta(name, fn) {
     try { await fn(); pass += 1; console.log(`PASS ${name}`); }
     catch (error) { fail += 1; console.log(`FAIL ${name}\n  ${error && error.message ? error.message : error}`); }
@@ -598,7 +582,6 @@ try {
         eq(Array.from(missing.keys()), []);
     });
 
-    // ---- 隔离 fail-closed（E 组）：无法确认隔离即终止，绝不记为成功 ----
     const makeIsolation = () => ({ enabled: true, restricted: new Set(), disposers: new Map(), applied: 0, failures: 0, lastError: '' });
     const quietLogger = () => ({ info() { }, warn() { }, error() { } });
 
@@ -782,7 +765,6 @@ try {
         assert.equal(backupExists, false, 'git 模式不应创建备份目录');
     });
 
-    // ---- 测试后对账（不变量 6）：假 npm 模拟「测试期改写工作区」 ----
     const makeFakeNpm = async (name, scriptBody) => {
         const binDir = path.join(tmpRoot, name, 'bin');
         await fs.mkdir(path.join(binDir, 'node_modules', 'npm', 'bin'), { recursive: true });
@@ -872,7 +854,6 @@ try {
         assert.match(reviewerInput, /--- 文件: package\.json ---/);
     });
 
-    // ---- F 组：递归忽略绕过（F1）、根级受保护目录指纹（F2）、最终三边界一致性（F3） ----
     await ta('F1：测试在 nested/node_modules 投放 payload.js → 检测为 + 新增、转人工、不进入审查', async () => {
         const script = `const fs = require('node:fs');
 fs.mkdirSync('nested/node_modules', { recursive: true });
@@ -933,7 +914,6 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
         assert.match(result.message, /late-append\.js/);
     });
 
-    // ---- G 组：截断 / 摘要送审 fail-closed（G1–G3） ----
     await ta('G1：单文件截断（reviewFileMaxChars 超限）→ 审查者 PASS 也 success:false', async () => {
         const { result, reviewerCalled } = await runReconWorkflow('g1-trunc', 'process.exit(0);', null, null, { reviewFileMaxChars: 10 });
         assert.equal(reviewerCalled, true);
@@ -970,7 +950,6 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
         assert.ok(logs.some((line) => line.includes('[安全降级]')), JSON.stringify(logs));
     });
 
-    // ---- 沙盒确认：Docker 不可用时不崩溃、不静默降级，而是询问人类是否关闭沙盒 ----
     const failingDetect = async () => ({ ok: false, reason: '测试用：Docker 未安装' });
     await ta('沙盒确认：用户选择关闭沙盒 → 宿主继续执行，message/日志标注安全降级', async () => {
         const seen = { request: null };
@@ -1110,9 +1089,7 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
         assert.match(rejected.message, /工作区无合法 DACW 标记/);
     });
 
-    // ---- v10 §0.1（1.1.1）：回滚地基文件残留修复（四场景，各一条独立断言） ----
-    // 临时目录显式放在仓库同级 tmp/ 下（本机 = E:\DSH_workspace\tmp），每次运行唯一子目录；
-    // 不建 test-fixtures/。历史运行目录不主动清理（测试内不做删除）。
+    // 临时目录放在仓库同级 tmp/ 下，每次运行唯一子目录；测试内不做清理（不建 test-fixtures/）。
     const rollbackTmpBase = path.resolve(import.meta.dirname, '..', 'tmp');
     await fs.mkdir(rollbackTmpBase, { recursive: true });
     const rollbackTmpRoot = await fs.mkdtemp(path.join(rollbackTmpBase, 'dacw-1.1.1-'));
@@ -1279,7 +1256,6 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
         eq(rejected.success, false);
         assert.match(rejected.message, /状态文件校验失败/);
     });
-    // ---- 工具层（plugin.apply）：dacw_rollback 注册 + 参数校验 + workspace 解析一致性 ----
     const makeDefaultHostServices = () => ({
         agentPresets: { register: async () => () => {} },
         subagents: {

@@ -1,22 +1,10 @@
 /**
- * DACW 协调器（Coordinator）—— 「写手 → 运行机 → 审查者 → 人工闸门」的确定性状态机。
+ * DACW 协调器 —— 「写手 → 运行机 → 审查者 → 人工闸门」的确定性状态机。
+ * 只依赖注入的 DSHContext（chat / log）；plugin.ts 负责接入 DSH 宿主。
  *
- * 本文件只依赖注入进来的 `DSHContext`（chat / log），不直接依赖任何宿主 API：
- *   - 独立运行 / 回归自测：见 selftest.mjs 与 demo.ts（注入 mock context）；
- *   - DSH Host 插件：见 plugin.ts（把 `chat` 接到 `ctx.subagents` 的子代理上，
- *     把 `log` 接到宿主日志，并注册 `dacw_run` 工具）。
- *
- * 安全不变量（改动前请先读 SAFETY.md）：
- *   1. 工作区内容恒等于「基线合并集」，任何时候都不先清空再等待；
- *   2. changed / deleted 均做词法越权校验；地基文件与高危目录禁止删除；
- *   3. 所有终止路径收敛到 NEED_HUMAN，绝不自动合入；
- *   4. 裁决必须为精确 JSON，解析失败一律按 REJECTED 处理；
- *   5. 测试在任何审查之前执行——审查是侦探性控制不是预防性控制，因此测试的
- *      执行位置由 sandbox 策略层决定：默认宿主直执（无隔离），容器模式为可选配置
- *      （见 sandbox.ts）；
- *   6. 审查对象 === 最终交付物：测试通过后必须重新枚举工作区与基线对账，任何无法
- *      解释的新增/删除/内容变更一律转人工（success:false），审查输入只来自对账后的
- *      最终清单。
+ * 安全不变量（改动前先读 SAFETY.md）：工作区 === 基线合并集；越权/地基删除拦截；
+ * 所有终止收敛到 NEED_HUMAN；裁决必须是精确 JSON；测试先于审查（侦探性控制）；
+ * 审查对象 === 最终交付物（测试后必须重新枚举对账）。
  */
 import * as path from 'path';
 import * as os from 'os';
@@ -38,11 +26,7 @@ const execFileAsync = promisify(execFile);
 const WORKSPACE_MARKER_MANAGED_BY = '@stmcw1/dacw';
 const LEGACY_WORKSPACE_MARKER_MANAGED_BY = '@local/dacw';
 
-/**
- * 校验 `.dacw-workspace` 标记内容：必须是本插件写入的 JSON（managedBy 匹配）。
- * 仅凭文件名接受标记会让任何带同名文件的目录通过安全闸门，因此必须校验内容。
- * 纯函数；plugin.ts 复用并 re-export 此实现（唯一事实来源）。
- */
+/** 校验 `.dacw-workspace` 标记内容（managedBy 匹配）——仅凭文件名会被绕过；纯函数，唯一事实源。 */
 export function isValidWorkspaceMarker(content: unknown): boolean {
     if (typeof content !== 'string' || content.trim() === '') return false;
     try {
@@ -57,20 +41,11 @@ export function isValidWorkspaceMarker(content: unknown): boolean {
 
 export { scanWriterOutputForSecrets };
 
-/**
- * 协调器对宿主的最小依赖面。
- *
- * `chat(agentId, prompt, context)` 拒绝（reject）时：
- *   - 超时错误必须带 `isChatTimeout === true`（安全重试策略依赖该结构化标记）；
- *   - 取消错误必须带 `isAbort === true` 或 `name === 'AbortError'`（不重试，立即终止）。
- */
+/** 协调器对宿主的最小依赖面。chat 拒绝时靠 isChatTimeout / isAbort 结构化标记区分。 */
 export interface DSHContext {
     chat: (agentId: string, prompt: string, context: string) => Promise<string>;
     log: (msg: string) => void;
-    /**
-     * 可选的人类交互能力（插件侧接 ctx.userQuestions）：沙盒不可用时用于弹出
-     * 「是否关闭沙盒」确认。缺失时引擎 fail-closed 停止（绝不静默降级到宿主执行）。
-     */
+    /** 可选人类交互（接 ctx.userQuestions）：沙盒不可用时确认是否降级；缺失即 fail-closed。 */
     askUserQuestion?: (request: SandboxConsentRequest) => Promise<SandboxConsentResult>;
 }
 
@@ -95,14 +70,11 @@ export interface EngineOptions {
     roleModels: { writer: string; reviewer: string } | null;
     /** 状态文件目录；null 表示 `os.tmpdir()/dacw-state`。 */
     stateDir: string | null;
-    /** 测试执行策略：默认 host（宿主直执，无隔离）；容器模式为可选配置（sandbox 分支）。 */
+    /** 测试执行策略：默认 host（无隔离）；容器模式为可选配置。 */
     sandbox: SandboxConfig;
-    /** 用户是否显式配置了 sandbox.mode="host"（用于日志分级：显式 → 红色警告；默认值 → 普通提示）。 */
+    /** 是否显式配置 sandbox.mode="host"（用于日志分级：显式 → 红色警告）。 */
     sandboxExplicit: boolean;
-    /**
-     * 逃生门（默认关）：允许"审查不完整"（输入被截断 / 锁文件仅送摘要）时仍放行 success:true。
-     * 打开即降低安全保证：只有显式配置才生效，且 message/日志/files 会持续标注。
-     */
+    /** 逃生门（默认关）：允许截断/仅摘要的审查放行 success:true；显式开启才生效且会持续标注。 */
     allowTruncatedReview: boolean;
     /** 写手输出秘密扫描（默认开启）：命中凭据模式时记录审计并按处置规则处理；false 显式关闭（降低安全保证）。 */
     secretScanEnabled: boolean;
@@ -172,11 +144,7 @@ const LOCK_REVIEW_DIGEST_FILES = ['package-lock.json', 'pnpm-lock.yaml', 'yarn.l
 /** 锁文件审查策略：只送 SHA256 摘要，不送全文（与下方摘要循环保持一致）。 */
 const LOCK_REVIEW_DIGEST_SET = new Set(LOCK_REVIEW_DIGEST_FILES);
 
-/**
- * 敏感文件默认不送模型审查（内容不进入审查输入）；文件仍正常交付、仍在 `files` 清单中。
- * 排除项记入 `reviewExcluded`，（iteratedKeys ∪ reviewExcluded === postDigest）与 message 标注。
- * 这是内容外发边界：秘密/AKey 不发给模型提供方，由人工在合入前审阅这些文件。
- */
+/** 敏感文件默认不送模型审查（内容不外发）；仍交付并保留在 files 中，排除项记入 reviewExcluded。 */
 const SENSITIVE_REVIEW_PATTERNS = [
     /^\.env$/i,
     /^\.env\..+$/i,
@@ -197,8 +165,7 @@ export function isSensitiveReviewFile(relPath: string): boolean {
     return SENSITIVE_REVIEW_PATTERNS.some((re) => re.test(base));
 }
 
-// [共享] 清理白名单（地基保护）：safeCleanWorkspace 保留 / mergeDelta 删除拦截 共用一份清单
-// `.dacw-workspace` 是 DACW 自己的目录标记，随工作区一起保留，不参与基线合并。
+// 清理白名单（地基保护）：safeCleanWorkspace 保留 / mergeDelta 删除拦截 共用；含 DACW 自己的标记。
 const CLEAN_PROTECTED_PATTERNS = [
     /^package\.json$/, /^package-lock\.json$/, /^tsconfig\.json$/, /^node_modules$/,
     /^requirements\.txt$/, /^Cargo\.toml$/, /^go\.mod$/, /^\.git$/,
@@ -209,17 +176,7 @@ function isFoundationName(name: string): boolean {
     return CLEAN_PROTECTED_PATTERNS.some(p => p.test(name));
 }
 
-/**
- * 列出工作区**根级**地基文件（不递归）：
- *   - 根级 readdir（不进入子目录）；
- *   - 显式排除 .git / node_modules / .dacw-workspace；
- *   - 其余条目按 isFoundationName 判定（复用同一份地基清单，不新造判定逻辑）；
- *   - 只返回普通文件（不返回目录/符号链接），返回文件名（非绝对路径）；无命中返回 []。
- *
- * 1.1.1 用途：captureRollbackPoint 在任务开始时记录该快照，rollbackTask 据此清理
- * 「任务期间新增、任务开始时不存在的根级地基文件」，修复回滚后地基文件残留。
- * 结果排序，保证同一工作区快照稳定（便于审计与断言）。
- */
+/** 列出根级地基文件（不递归）：排除 .git/node_modules/.dacw-workspace，仅普通文件并排序。 */
 export async function listRootFoundationFiles(workspaceDir: string): Promise<string[]> {
     const resolved = path.resolve(workspaceDir);
     const entries = await fs.readdir(resolved, { withFileTypes: true });
@@ -250,11 +207,7 @@ function touchesRiskyDir(relPath: string): boolean {
     return parts.includes('.git') || parts.includes('node_modules');
 }
 
-/**
- * [协议 v2] 增量合并：legacyFull=以输出替换整个基线（未提及的基线文件删除）；
- * delta=基线合并（未提及的保留）。changed 与 deleted 均做越权拦截；受保护地基文件与
- * 高危目录（.git / node_modules）禁止删除。仅做词法校验，不触 fs。
- */
+/** [协议 v2] 增量合并：legacyFull 替换基线、delta 保留未提及文件；越权/地基删除均拦截。 */
 export function mergeDelta(base: Map<string, string>, delta: WriterDelta, workspaceDir: string): Map<string, string> {
     const nextBase = delta.legacyFull ? new Map<string, string>() : new Map(base);
     for (const d of delta.deleted) {
@@ -272,17 +225,7 @@ export function mergeDelta(base: Map<string, string>, delta: WriterDelta, worksp
     return nextBase;
 }
 
-// ================= 会话操作策略 =================
-/**
- * DSH 宿主存在会话分叉能力（AGENT_METHODS.session_fork / "session/fork"，
- * unstable_forkSession，experimental，需 agent 声明 session.fork capability），
- * 但当前插件 context.chat(agentId, prompt, context) 三参签名【未暴露 fork】。
- *
- * 设计红线（不可妥协）：失败反馈必须走显式 prompt（本文件 feedback 机制）；
- * 分叉只能丢"噪音"（残缺 JSON），绝不能丢"教训"（测试日志、REJECTED 原因）。
- * 宿主向插件暴露稳定 fork API 后实现本接口并在失败路径接入；当前 no-op，
- * DSH 适配层（plugin.ts）通过独立的子代理会话承担等价的"干净上下文"职责。
- */
+/** 宿主暂未暴露稳定 fork API，当前 no-op。失败反馈必须走显式 prompt；分叉只丢噪音不丢教训。 */
 interface ConversationOps {
     checkpoint(): void;
     discardSinceCheckpoint(): Promise<void>;
@@ -292,7 +235,6 @@ const NOOP_CONVERSATION: ConversationOps = {
     async discardSinceCheckpoint(): Promise<void> { },
 };
 
-// ================= 日志美化模块 =================
 function getTimeStr(): string {
     const d = new Date();
     const hh = String(d.getHours()).padStart(2, '0');
@@ -349,8 +291,7 @@ async function safeChat(context: DSHContext, agentId: string, prompt: string, co
                 logError(context, `[取消] ${agentId} 调用被取消，工作流终止。`);
                 return { ok: false, reason: lastReason, aborted: true };
             }
-            // 超时绝不立即并发重试：会话中仍挂着未完成的请求，立即重试会造成
-            // 并发与上下文错乱。按结构化标记判断（不再依赖错误文案字符串匹配）。
+            // 超时不在会话仍挂请求时并发重试（会上下文错乱）；按结构化标记判断。
             if (e?.isChatTimeout === true) {
                 logError(context, `[警告] ${agentId} 响应超时，为了防止并发导致上下文错乱，放弃本次重试。`);
                 break;
@@ -363,10 +304,7 @@ async function safeChat(context: DSHContext, agentId: string, prompt: string, co
     return { ok: false, reason: lastReason };
 }
 
-/**
- * 逐段检查（工作区真实根 → 目标）已存在的路径祖先：任一段是符号链接或非目录即拒绝。
- * 必须在 mkdir 之前调用——否则 mkdir 会顺着链接在工作区外创建目录。
- */
+/** 逐段检查已存在的路径祖先：任一段是符号链接或非目录即拒绝；必须在 mkdir 之前调用。 */
 async function assertNoSymlinkAncestors(realRoot: string, targetPath: string): Promise<void> {
     const relative = path.relative(realRoot, targetPath);
     if (relative.startsWith('..') || path.isAbsolute(relative)) {
@@ -405,21 +343,19 @@ async function resolveInsideWorkspaceReal(workspaceDir: string, relPath: string)
     return { root, target };
 }
 
-// 彻底使用真实路径 (realpath) 并进行 lstat 校验，防符号链接越权
+/** 写入工作区文件：词法越权拦截 + realpath/逐段符号链接校验 + 真实父目录复核。 */
 async function safeWriteFile(workspaceDir: string, relativeFilePath: string, content: string) {
-    // 1. 词法校验（防 `../`）+ 高危目录拦截
+    // 词法校验（防 `../`）+ 高危目录拦截
     if (touchesRiskyDir(relativeFilePath)) {
         throw new Error(`[安全拦截] 禁止修改受保护目录（.git / node_modules）：${relativeFilePath}`);
     }
 
-    // 2. 真实路径 + 逐段符号链接校验（必须在 mkdir 之前）
+    // 真实路径 + 逐段符号链接校验（必须在 mkdir 之前）
     const { root, target: targetPath } = await resolveInsideWorkspaceReal(workspaceDir, relativeFilePath);
 
-    // 3. 确保父目录存在
     const parentDir = path.dirname(targetPath);
     await fs.mkdir(parentDir, { recursive: true });
 
-    // 4. lstat 检查：目标是否已存在且是个符号链接
     try {
         const stat = await fs.lstat(targetPath);
         if (stat.isSymbolicLink()) {
@@ -429,7 +365,6 @@ async function safeWriteFile(workspaceDir: string, relativeFilePath: string, con
         if (e.code !== 'ENOENT') throw e;
     }
 
-    // 5. 真实路径复核（防 mkdir 后父目录仍是链接）
     const realParentDir = await fs.realpath(parentDir);
     if (!realParentDir.startsWith(root + path.sep) && realParentDir !== root) {
         throw new Error(`[安全拦截] 目标文件的真实父目录越权：${relativeFilePath}`);
@@ -468,26 +403,12 @@ async function safeCleanWorkspace(workspaceDir: string) {
     }
 }
 
-// ================= 测试后对账（安全不变量 6：审查对象 === 最终交付物） =================
-/**
- * 忽略集只在【根目录】生效（相对路径无分隔符）。子目录里的同名条目
- * （如 nested/node_modules/...、sub/.git/...）不忽略，正常纳入对账与审查——
- * 否则测试可以在嵌套 node_modules 里投放文件而完全绕过对账。
- * `.dacw-workspace` 是 DACW 自己的根级标记文件，根层级忽略即可，无内容风险。
- */
+/** 忽略集仅在根级生效；子目录同名条目不忽略，否则测试可在嵌套目录投放文件绕过对账。 */
 const ROOT_DIGEST_IGNORED = new Set(['.dacw-workspace']);
-/**
- * F2：根级 .git / node_modules 不是「无害」——按「存在性 + 顶层条目列表 + 摘要」
- * 单独对账（fingerprintProtectedDirs），不递归内容；测试若增删顶层条目 → 转人工。
- */
+/** 根级 .git / node_modules 只做「存在性 + 顶层条目」指纹对账，不递归内容。 */
 const PROTECTED_ROOT_DIRS = ['.git', 'node_modules'];
 
-/**
- * 递归枚举工作区，返回「相对路径（统一用 / 分隔）→ 文件内容 SHA256」。
- * 安全语义：遇到符号链接或非普通文件项直接抛错（fail-closed）——对账对象必须可
- * 完整、确定地枚举；忽略仅在根级成立，根级 .git / node_modules 交由
- * fingerprintProtectedDirs 做指纹对账，不递归其内容。
- */
+/** 递归枚举工作区 → {相对路径: SHA256}；遇符号链接/非普通文件直接抛错（fail-closed）。 */
 export async function enumerateWorkspace(root: string): Promise<Map<string, string>> {
     const resolvedRoot = path.resolve(root);
     const rootStat = await fs.lstat(resolvedRoot);
@@ -500,9 +421,7 @@ export async function enumerateWorkspace(root: string): Promise<Map<string, stri
         entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));   // 稳定顺序，便于对账与断言
         const atRoot = relPrefix === '';
         for (const entry of entries) {
-            // F1：忽略只在根级成立，子目录同名条目不忽略。
             if (atRoot && ROOT_DIGEST_IGNORED.has(entry.name)) continue;
-            // F2：根级 .git / node_modules 不进入文件摘要（单独做顶层条目指纹）。
             if (atRoot && PROTECTED_ROOT_DIRS.includes(entry.name)) continue;
             const full = path.join(dir, entry.name);
             const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
@@ -521,10 +440,8 @@ export async function enumerateWorkspace(root: string): Promise<Map<string, stri
 }
 
 /**
- * 根级受保护目录（.git / node_modules）指纹 =「存在性 + 顶层条目列表 + 摘要」。
- * 只读顶层 dirent，不递归内容、不跟随符号链接；目录不存在则不记录（缺失/新建由
- * diffDigest 的 - / + 表达）。测试期增删顶层条目（或创建/删除整个目录）都会改变
- * 指纹 → 对账转人工。
+ * 根级受保护目录指纹 =「存在性 + 顶层条目列表 + 摘要」：只读顶层 dirent、不递归；
+ * 目录不存在则不记录；测试期增删顶层条目会改变指纹 → 对账转人工。
  */
 export async function fingerprintProtectedDirs(
     root: string,
@@ -553,9 +470,7 @@ export async function fingerprintProtectedDirs(
 }
 
 /**
- * 对比两份「相对路径 → SHA256」摘要，输出三类差异：
- *   + 新增（post 有、base 无）；- 删除（base 有、post 无）；~ 内容变更（两边都有但哈希不同）。
- * 每条含文件路径与原因；输出按路径稳定排序。
+ * 对比两份摘要，输出三类差异：+ 新增 / - 删除 / ~ 内容变更；每条含路径与原因，按路径稳定排序。
  */
 export function diffDigest(base: Map<string, string>, post: Map<string, string>): string[] {
     const entries: { kind: '+' | '-' | '~'; rel: string }[] = [];
@@ -584,10 +499,7 @@ function formatDigestDiff(diffs: string[], maxEntries = 20): string {
 
 const workspaceLocks = new Map<string, Promise<void>>();
 
-/**
- * 引擎入口：注入宿主能力，返回 `executeTask(taskId, workspaceDir, taskPrompt)`。
- * `options` 可覆盖 CONFIG 默认值；同一工作区的任务在进程内串行执行。
- */
+/** 引擎入口：注入宿主能力，返回 executeTask；options 覆盖默认配置；同工作区任务进程内串行。 */
 export function apply(context: DSHContext, options?: Partial<EngineOptions>) {
     const resolved = resolveEngineOptions(options);
     return async function executeTask(rawTaskId: string, workspaceDir: string, taskPrompt: string) {
@@ -606,7 +518,6 @@ export function apply(context: DSHContext, options?: Partial<EngineOptions>) {
     };
 }
 
-// ================= 结构化裁决协议 =================
 type ReviewVerdict = { verdict: 'PASS' | 'REJECTED'; reasons: string[] };
 
 export function parseReviewVerdict(raw: string): ReviewVerdict | null {
@@ -634,7 +545,7 @@ const REVIEWER_PROMPT =
     '格式为 {"verdict":"PASS"} 或 {"verdict":"REJECTED","reasons":["问题1","问题2"]}；' +
     '禁止输出任何其他判定性文字。PASS 仅表示你确认代码无安全、越权、边界问题，且完整实现了任务需求。';
 
-// [漏洞9修复] 嗅探补齐 pyproject.toml 和 setup.py，精简参数
+// 按项目标记文件嗅探测试命令（写手不控制命令）；无标记时回退 npm run test。
 function sniffTestCommand(workspaceDir: string): { command: string; args: string[] } {
     const safeDir = path.resolve(workspaceDir);
 
@@ -655,7 +566,6 @@ function sniffTestCommand(workspaceDir: string): { command: string; args: string
     return { command: 'npm', args: ['run', 'test'] };
 }
 
-// ================= 写手增量解析与基线管理 =================
 interface WriterDelta {
     changed: { file: string; code: string }[];
     deleted: string[];
@@ -742,12 +652,7 @@ function buildWriterPrompt(taskPrompt: string, baseFiles: Map<string, string>, f
     return feedback ? `${taskPrompt}\n\n${rule}\n\n${base}\n\n${feedback}` : `${taskPrompt}\n\n${rule}\n\n${base}`;
 }
 
-/**
- * 任务开始前捕获回滚点：
- *   - 根级 .git 存在 → 记录 HEAD commit（git 模式，回滚时只给提示，DACW 不执行 git 命令）；
- *   - 否则 → 整目录备份到 stateDir/backup/<hash>/（workspace 模式，回滚时由 DACW 恢复）。
- * 备份排除 .git / node_modules / .dacw-workspace。
- */
+/** 任务开始前捕获回滚点：有 .git 记录 HEAD；否则整目录备份（排除 .git/node_modules/.dacw-workspace）。 */
 export async function captureRollbackPoint(
     workspaceDir: string,
     stateDir: string,
@@ -827,16 +732,9 @@ export interface RollbackExecutionInfo {
 export type RollbackBeforeExecute = (info: RollbackExecutionInfo) => Promise<void>;
 
 /**
- * 执行一次任务回滚：
- *   - 先验证工作区 `.dacw-workspace` 标记合法，再按 (stateDir, rawTaskId, workspaceDir) 载入状态；
- *   - git 模式只返回命令提示（DACW 不执行任何 git 命令，绝不自动 reset/clean）；
- *   - workspace 模式从任务开始前的备份恢复（`safeCleanWorkspace` 语义 + 捕获时同款过滤规则；
- *     备份保留供审计/重试，不删除）；恢复前按 `foundationAtStart` 三态清理任务期间新增的
- *     根级地基文件（undefined=跳过；[]=清理全部；列表=只清理不在列表中的）；
- *   - 全部失败路径 fail-closed（success:false + 明确 message），回滚后任务必须终止
- *     （工作区内容 ≠ baseFiles，不变量 1 已破坏），审计写入 status=NEED_HUMAN、lastError=已回滚。
- *   - 可选 `onBeforeExecute`：在真正执行 git-hint/workspace-restore 之前调用，供调用方做人工确认；
- *     回调抛错直接冒泡（不写审计、不改工作区、不返回 success）。
+ * 执行一次任务回滚：先校验工作区标记并载入状态；git 模式只返回命令提示（不执行 git）；
+ * workspace 模式从备份恢复，并按 foundationAtStart 三态清理任务期间新增的根级地基文件；
+ * 所有失败 fail-closed，回滚后任务终止。onBeforeExecute 用于人工确认，抛错即中止。
  */
 export async function rollbackTask(
     stateDir: string,
@@ -851,7 +749,6 @@ export async function rollbackTask(
     const fail = (message: string, mode: RollbackMode | null = null, record: RollbackRecord | null = null): RollbackResult =>
         ({ success: false, mode, record, message });
 
-    // 1. 验证工作区标记
     let markerContent: string | null = null;
     try {
         markerContent = await fs.readFile(path.join(resolvedWorkspace, '.dacw-workspace'), 'utf8');
@@ -874,13 +771,11 @@ export async function rollbackTask(
         return fail(`未找到任务 ${rawTaskId} 的状态记录`);
     }
 
-    // 3. 回滚点
     const rollbackPoint = state.rollbackPoint;
     if (!rollbackPoint) {
         return fail('该任务未记录回滚点（可能在回滚点捕获失败后终止，或无回滚能力）');
     }
 
-    // 4. 回滚前文件清单
     let beforeDigest: Map<string, string>;
     try {
         beforeDigest = await enumerateWorkspace(resolvedWorkspace);
@@ -890,8 +785,7 @@ export async function rollbackTask(
     const beforeFiles = Array.from(beforeDigest.keys());
     const at = new Date().toISOString();
 
-    // 可选执行前回调（人工确认/二次授权）：位置在 beforeFiles 之后、模式分支之前。
-    // 回调抛错直接向上冒泡——不写 rollback 审计、不改工作区、不返回 success。
+    // 可选执行前回调（人工确认）：在模式分支之前调用；抛错直接冒泡（不写审计、不改工作区）。
     if (typeof onBeforeExecute === 'function') {
         await onBeforeExecute({
             mode: rollbackPoint.mode === 'git' ? 'git-hint' : 'workspace-restore',
@@ -920,17 +814,13 @@ export async function rollbackTask(
         message = `检测到 git 仓库。DACW 不执行 git 命令，请手动回滚：\n${hint}\n\n`
             + `回滚点：${rollbackPoint.ref}\n捕获时间：${rollbackPoint.capturedAt}`;
     } else {
-        // 5b. workspace 模式：从备份恢复。
         const backupDir = path.join(resolvedStateDir, 'backup', rollbackPoint.ref);
         if (!fsSync.existsSync(backupDir)) {
             return fail(`备份目录不存在（可能已被清理）：${backupDir}`);
         }
         try {
             await safeCleanWorkspace(resolvedWorkspace);
-            // 1.1.1 地基文件三态清理（仅根级、不递归；判定用 Array.isArray + 长度，不靠键缺失 vs undefined）：
-            //   - undefined（1.1.0 旧 state；git 模式不会进入本分支）→ 跳过，保持 1.1.0 行为；
-            //   - []：任务开始时无地基文件 → 清理所有根级地基文件；
-            //   - 非空数组：清理不在快照中的根级地基文件（快照内的保留，内容由备份恢复）。
+            // 地基文件三态清理（仅根级）：undefined=跳过（旧 state）；[]=清理全部；非空=只清理不在快照中的。
             if (Array.isArray(rollbackPoint.foundationAtStart)) {
                 const keptFoundation = new Set(rollbackPoint.foundationAtStart);
                 for (const name of await listRootFoundationFiles(resolvedWorkspace)) {
@@ -977,7 +867,6 @@ export async function rollbackTask(
             record.mode, record);
     }
 
-    // 7. 成功
     return { success: true, mode: record.mode, record, message };
 }
 
@@ -998,9 +887,7 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
     logSystem(context, '启动 DACW (防御性智能体编程工作流, 输出协议 v2)...');
     logModelConfig(context, options.roleModels);
     const STATE_DIR = options.stateDir ?? path.join(os.tmpdir(), 'dacw-state');
-    // 状态校验默认确定性 SHA-256（跨调用可验证）；需要更强防篡改能力时由调用方注入
-    // stateChecksumFn（如外部密钥 HMAC）。回滚必须使用与写入时相同的 checksumFn，
-    // 因此 runWorkflow 与 rollbackTask 的注入点必须一致（plugin 从 resolveEngineOptions 结果透传）。
+    // 状态校验默认 SHA-256；回滚必须与写入使用同一 checksumFn（plugin 从 resolveEngineOptions 透传）。
     const stateManager = new StateManager(STATE_DIR, rawTaskId, workspaceDir, options.stateChecksumFn ?? undefined);
 
     // 沙盒策略在 stateManager.init 之后解析：blocked 时需要记录 NEED_HUMAN 状态并等待人类确认。
@@ -1027,9 +914,7 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
     try {
         await stateManager.init(taskPrompt);
 
-        // 测试执行策略只解析一次（默认 host 不探测 Docker；仅显式 auto/docker 才探测）。
-        // auto：Docker 不可用时通过宿主交互 seam（ctx.userQuestions）询问是否关闭沙盒；
-        // docker：显式要求容器，不可用时直接拒绝运行（不询问、不降级）。
+        // 测试执行策略只解析一次：auto 在 Docker 不可用时交互确认降级；docker 不可用直接拒绝（不降级）。
         sandboxPlan = await resolveExecutionPolicy(options.sandbox, options.sandboxDetect ?? detectDocker);
         logSystem(context, `🛡️ 测试执行策略：${describePolicy(sandboxPlan)}`);
         if (sandboxPlan.kind === 'blocked' && sandboxPlan.mode === 'auto') {
@@ -1074,8 +959,7 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
                 + '子代理工具隔离与审查者审计均不构成对测试进程的约束。');
         }
 
-        // 任务开始前捕获回滚点：git 模式记录 HEAD（回滚只提示，不执行 git 命令）；否则整目录备份。
-        // 捕获失败 → fail-closed：本次任务不启动（绝不带着“没有回滚点”的现实继续写代码）。
+        // 捕获回滚点：git 记录 HEAD，否则整目录备份；捕获失败 → fail-closed（任务不启动）。
         try {
             const rollbackPoint = await captureRollbackPoint(workspaceDir, STATE_DIR, rawTaskId);
             await stateManager.update((s) => { s.rollbackPoint = rollbackPoint; });
@@ -1097,7 +981,6 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
             finalFiles = null;
             conversation.checkpoint();
 
-            // 写手阶段
             logProgress(context, round, options.maxRounds, startTime, '写手思考中...');
             const writerOutcome = await safeChat(
                 context, 'writer-agent',
@@ -1113,7 +996,6 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
                 continue;
             }
 
-            // 解析 + 合并 + 落盘
             let delta: WriterDelta;
             try {
                 delta = parseWriterDelta(writerOutcome.text, options.writerOutputMaxChars);
@@ -1125,8 +1007,7 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
                 continue;
             }
 
-            // 秘密扫描（默认开启）：命中 → 本轮拒绝（不落盘、不测试），feedback 只写「文件+类别」、
-            // 绝不回显密钥原文；随后 continue 进入下一轮让写手修正。
+            // 秘密扫描：命中即拒绝本轮（不落盘/不测试），反馈只写「文件+类别」，绝不回显原文。
             if (options.secretScanEnabled) {
                 const secretHit = scanWriterOutputForSecrets(delta);
                 await stateManager.update((s) => {
@@ -1171,9 +1052,8 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
                 throw new Error(`工作区落盘崩溃，一致性已破坏：${e.message}`);
             }
 
-            // 测试前快照（不变量 6 的基准）：测试不得改变工作区任何已有内容。
-            // baseDigest 来自写手基线（内存），preDigest 是测试前工作区快照（基线 ∪ 地基文件，
-            // 如 package.json）——以快照为期望状态，否则地基文件会被 diff 误判为"新增"。
+            // 测试前快照（对账基准）：以「基线 ∪ 地基文件」磁盘快照为期望状态，
+            // 否则地基文件会被 diff 误判为新增。
             const baseDigest = new Map<string, string>();
             for (const [rel, content] of baseFiles) {
                 baseDigest.set(rel.split(path.sep).join('/'), crypto.createHash('sha256').update(content, 'utf8').digest('hex'));
@@ -1200,7 +1080,6 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
                 return finish(false, `写入后的工作区与基线不一致（${baselineMismatch.length} 个文件），需人工介入：${detail}`, round);
             }
 
-            // 运行机阶段
             logProgress(context, round, options.maxRounds, startTime, '运行机测试中...');
             const sniffed = sniffTestCommand(workspaceDir);
             const testRun = await runner.run(sniffed.command, sniffed.args);
@@ -1246,7 +1125,6 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
             finalFiles = Array.from(postDigest.keys());
             logSuccess(context, `测试后对账通过：${postDigest.size} 个交付文件与基线一致`);
 
-            // 审查阶段
             logProgress(context, round, options.maxRounds, startTime, '审查员代码审计中...');
             let actualCodes = '';
             let readFailed = false;
@@ -1262,8 +1140,7 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
             const unreviewedFiles: string[] = [];
             const lockDigestFiles: string[] = [];
 
-            // 审查输入有上限：超出时按文件头截断并在 payload 中显式标记，避免超大工作区
-            // 把审查请求撑爆（或超时）却误报为“达到最大轮次”。
+            // 审查输入有上限：超出时按文件头截断并在 payload 标记，避免撑爆请求或误报为轮次耗尽。
             const appendReviewChunk = (chunk: string): boolean => {
                 const remaining = options.reviewInputMaxChars - actualCodes.length;
                 if (chunk.length <= remaining) {
@@ -1329,8 +1206,7 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
                             // 总输入上限截断——记录当前文件与其余未送审文件（fail-closed 明细）。
                             truncatedFiles.push(`${relDisplay}（受总输入上限 ${options.reviewInputMaxChars} 字符限制，未能完整送审）`);
                             const remainingKeys = reviewKeys.slice(i + 1).map((key) => key.split(path.sep).join('/'));
-                            // 敏感文件不会因截断改变"不送审"的原因（敏感排除）；补记到 reviewExcluded，
-                            // 且不进入 "未送审（审查输入上限）" 清单，避免 allowTruncatedReview 放行时标注错因。
+                            // 截断后剩余敏感文件补记 reviewExcluded（不混入「未送审」清单，避免放行时标错原因）。
                             for (const key of remainingKeys) {
                                 if (isSensitiveReviewFile(key)) reviewExcluded.add(key);
                             }
@@ -1394,8 +1270,7 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
                 s.reviewExcluded = excludedForAudit.length > 0 ? excludedForAudit : null;
             });
 
-            // 零送审 fail-closed：没有任何文件送入模型审查（全部被敏感排除）→ 不放行 success:true。
-            // 不依赖 allowTruncatedReview（该逃生门只覆盖截断/摘要，不覆盖"零语义审查"）。
+            // 零送审 fail-closed：全部文件被敏感排除时不放行 success:true（该逃生门不覆盖此路径）。
             if (iteratedKeys.length === 0 && reviewExcluded.size > 0) {
                 const message = `本次无任何文件送模型审查，全部需人工确认（${excludedForAudit.length} 个敏感文件被排除：`
                     + `${excludedForAudit.slice(0, 20).join(', ')}${excludedForAudit.length > 20 ? ' …' : ''}）。已拒绝 success:true。`;
@@ -1451,11 +1326,8 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
                 return finish(false, message, round);
             }
 
-            // 最终三边界一致性断言——`iteratedKeys ∪ reviewExcluded === postDigest.keys()`、
-            // finalFiles 保留完整清单（敏感文件确实交付，只是不送审）；
-            // 且审查结束再枚举必须与 postDigest（及受保护目录指纹）一致（防审查期间被变动）。
-            // 任一不等一律 success:false 转人工，绝不放行 success:true。
-            // （allowTruncatedReview=true 时允许审查不完整，但 finalFiles 与再枚举一致性仍然强制。）
+            // 最终三边界断言：审查覆盖 ∪ 敏感排除 = postDigest；finalFiles 保留完整清单；
+            // 审查结束再枚举必须与 postDigest（及受保护目录指纹）一致。任一不等 → success:false。
             let recheckDigest: Map<string, string>;
             let recheckProtected: Map<string, string>;
             try {
@@ -1517,8 +1389,7 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
 
             await stateManager.update((s) => { s.status = 'NEED_HUMAN'; });
             logSuccess(context, '全链路通过！进入人工闸门审核。');
-            // 交付清单行数汇总（写进 finish message）；随后在清单条目上标注敏感文件
-            //（敏感文件仍交付，只是未送模型审查——用后缀与"截断/未送审"区分）。
+            // 交付清单行数汇总；敏感文件仍交付但未送审，用后缀标注（与截断/未送审区分）。
             const deliveredFiles = finalFiles ?? Array.from(baseFiles.keys());
             const totalLines = deliveredFiles.reduce((sum, rel) => {
                 const content = baseFiles.get(rel);
