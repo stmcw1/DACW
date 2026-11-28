@@ -1170,7 +1170,7 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
         assert.equal(await pathExists(path.join(wsDir, 'package.json')), true,
             'git 模式只返回回滚指令，不清理地基文件');
     });
-    await ta('1.1.1 场景4：1.1.0 旧 state（无 foundationAtStart 键）→ 回滚跳过地基清理', async () => {
+    await ta('1.x state 在 2.0.0 下被拒绝：rollbackTask 不迁移、不触碰工作区', async () => {
         const base = path.join(rollbackTmpRoot, 'case4-old-state');
         const wsDir = path.join(base, 'workspace');
         const stateDir = path.join(base, 'state');
@@ -1179,13 +1179,11 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
         await fs.mkdir(wsDir, { recursive: true });
         await fs.mkdir(backupDir, { recursive: true });
         await writeWorkspaceMarker(wsDir);
-        const originalPackage = JSON.stringify({ name: 'original-1.1.0', version: '1.0.0' });
-        // 任务开始前的备份（模拟 1.1.0 的 captureRollbackPoint 产物）
-        await fs.writeFile(path.join(backupDir, 'package.json'), originalPackage, 'utf8');
-        // 任务结束后的工作区：写手改过的 package.json（地基文件仍在）
-        await fs.writeFile(path.join(wsDir, 'package.json'), JSON.stringify({ name: 'task-modified' }), 'utf8');
+        const backedUpPackage = JSON.stringify({ name: 'original-1.1.0', version: '1.0.0' });
+        const taskModifiedPackage = JSON.stringify({ name: 'task-modified' });
+        await fs.writeFile(path.join(backupDir, 'package.json'), backedUpPackage, 'utf8');
+        await fs.writeFile(path.join(wsDir, 'package.json'), taskModifiedPackage, 'utf8');
         const taskId = 'selftest-110-old-state';
-        // 1.1.0 WorkflowState 字段集合；rollbackPoint 不含 foundationAtStart（手工构造 JSON，不建 fixture）
         const oldStateBody = {
             taskId,
             taskPrompt: '1.1.0 old state',
@@ -1200,24 +1198,20 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
             rollback: null,
             lastError: null,
         };
-        const checksum = StateManager.computeChecksum(oldStateBody);
         const safeTaskId = taskId.replace(/[^a-zA-Z0-9_\-]/g, '_');
         const idHash = crypto.createHash('sha256')
             .update(taskId + '\n' + String(path.resolve(wsDir)))
             .digest('hex').slice(0, 8);
         await fs.mkdir(stateDir, { recursive: true });
         const stateFile = path.join(stateDir, `state_${safeTaskId}_${idHash}.json`);
-        await fs.writeFile(stateFile, JSON.stringify({ version: 1, ...oldStateBody, checksum }, null, 2), 'utf8');
+        await fs.writeFile(stateFile, JSON.stringify({ version: 1, ...oldStateBody, checksum: 'legacy-checksum' }, null, 2), 'utf8');
         const res = await rollbackTask(stateDir, taskId, wsDir, 'selftest 1.1.0 old state');
-        assert.equal(res.success, true, res.message);
-        eq(res.mode, 'workspace-restore');
-        // 断言 ①：旧 state 读出后 rollbackPoint.foundationAtStart 仍为 undefined
-        const persisted = JSON.parse(await fs.readFile(stateFile, 'utf8'));
-        assert.equal(persisted.rollbackPoint.foundationAtStart, undefined);
-        // 断言 ②：回滚后工作区已有 package.json 仍在（跳过地基清理；内容由备份恢复）
-        assert.equal(await pathExists(path.join(wsDir, 'package.json')), true,
-            '1.1.0 旧 state 回滚不应清理已有地基文件');
-        eq(await fs.readFile(path.join(wsDir, 'package.json'), 'utf8'), originalPackage);
+        assert.equal(res.success, false);
+        assert.match(res.message, /1\.x 版本的 state 文件/);
+        assert.match(res.message, /DACW 2\.0\.0 不兼容 1\.x state/);
+        // 工作区与备份均未被触碰
+        eq(await fs.readFile(path.join(wsDir, 'package.json'), 'utf8'), taskModifiedPackage);
+        eq(await fs.readFile(path.join(backupDir, 'package.json'), 'utf8'), backedUpPackage);
     });
     await ta('状态校验注入点：默认 null → SHA-256 跨调用可回滚；自定义函数可透传', async () => {
         eq(DEFAULT_ENGINE_OPTIONS.stateChecksumFn, null);
@@ -1256,6 +1250,162 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
         eq(rejected.success, false);
         assert.match(rejected.message, /状态文件校验失败/);
     });
+
+    const p1StateFilePath = (stateDir, taskId, wsDir) => {
+        const safeTaskId = taskId.replace(/[^a-zA-Z0-9_\-]/g, '_');
+        const idHash = crypto.createHash('sha256')
+            .update(taskId + '\n' + String(wsDir))
+            .digest('hex').slice(0, 8);
+        return path.join(stateDir, `state_${safeTaskId}_${idHash}.json`);
+    };
+    const p1ReadState = async (stateDir) => {
+        const name = (await fs.readdir(stateDir)).find((entry) => entry.startsWith('state_'));
+        return JSON.parse(await fs.readFile(path.join(stateDir, name), 'utf8'));
+    };
+    const p1Fixture = async (tag) => {
+        const base = path.join(rollbackTmpRoot, `p1-${tag}`);
+        const wsDir = path.join(base, 'workspace');
+        const stateDir = path.join(base, 'state');
+        await fs.mkdir(wsDir, { recursive: true });
+        await writeWorkspaceMarker(wsDir);
+        const taskId = `p1-${tag}`;
+        return { wsDir, stateDir, taskId, manager: new StateManager(stateDir, taskId, wsDir) };
+    };
+
+    await ta('P1-①：2.0.0 新 state 的 load 成功（version=2 / INIT / running / feedback=null）', async () => {
+        const f = await p1Fixture('load');
+        await f.manager.init('p1 load');
+        const loaded = await f.manager.load();
+        assert.ok(loaded);
+        eq(loaded.version, 2);
+        eq(loaded.currentState, 'INIT');
+        eq(loaded.phase, 'running');
+        eq(loaded.feedback, null);
+        assert.equal(loaded.corruptionFlags, undefined);
+    });
+    await ta('P1-②：rollbackTask 对新 state 成功（workspace 恢复 + 状态终止）', async () => {
+        const f = await p1Fixture('rollback');
+        await fs.writeFile(path.join(f.wsDir, 'seed.txt'), 'seed\n', 'utf8');
+        const point = await captureRollbackPoint(f.wsDir, f.stateDir, f.taskId);
+        await f.manager.init('p1 rollback');
+        await f.manager.update((s) => { s.rollbackPoint = point; });
+        await fs.writeFile(path.join(f.wsDir, 'writer-added.js'), '// new\n', 'utf8');
+        const res = await rollbackTask(f.stateDir, f.taskId, f.wsDir, 'p1 rollback');
+        assert.equal(res.success, true, res.message);
+        eq(res.mode, 'workspace-restore');
+        assert.equal(await pathExists(path.join(f.wsDir, 'writer-added.js')), false);
+        const persisted = await p1ReadState(f.stateDir);
+        eq(persisted.status, 'NEED_HUMAN');
+        eq(persisted.currentState, 'NEED_HUMAN');
+        eq(persisted.phase, 'terminal');
+    });
+    await ta('P1-③：1.x state（version: 1）→ load 抛错，文案明确不兼容', async () => {
+        const f = await p1Fixture('v1');
+        await fs.mkdir(f.stateDir, { recursive: true });
+        const file = p1StateFilePath(f.stateDir, f.taskId, f.wsDir);
+        await fs.writeFile(file, JSON.stringify({ version: 1, taskId: f.taskId, checksum: 'legacy' }, null, 2), 'utf8');
+        await assert.rejects(
+            () => new StateManager(f.stateDir, f.taskId, f.wsDir).load(),
+            (error) => {
+                assert.match(error.message, /检测到 1\.x 版本的 state 文件/);
+                assert.match(error.message, /DACW 2\.0\.0 不兼容 1\.x state/);
+                assert.match(error.message, /version=1/);
+                return true;
+            });
+    });
+    await ta('P1-④：checksumFn 仅构造时注入，写入/读取共用同一函数', async () => {
+        const f = await p1Fixture('checksum');
+        const fn = (body) => 'p1custom:' + body.length;
+        await new StateManager(f.stateDir, f.taskId, f.wsDir, fn).init('p1 checksum');
+        const persisted = await p1ReadState(f.stateDir);
+        assert.match(String(persisted.checksum), /^p1custom:\d+$/);
+        assert.ok(await new StateManager(f.stateDir, f.taskId, f.wsDir, fn).load());
+        await assert.rejects(
+            () => new StateManager(f.stateDir, f.taskId, f.wsDir).load(),
+            /checksum 不匹配/);
+    });
+    await ta('P1-⑤：两阶段写原子性（temp→rename，无 tmp 残留、内容可重读）', async () => {
+        const f = await p1Fixture('atomic');
+        await f.manager.init('p1 atomic');
+        await f.manager.saveRunning({ round: 2 });
+        const entries = await fs.readdir(f.stateDir);
+        assert.equal(entries.some((name) => name.endsWith('.tmp')), false, JSON.stringify(entries));
+        assert.equal(entries.filter((name) => name.startsWith('state_')).length, 1, JSON.stringify(entries));
+        const reparsed = await new StateManager(f.stateDir, f.taskId, f.wsDir).load();
+        assert.ok(reparsed);
+        eq(reparsed.round, 2);
+        await f.manager.saveTransition('INIT', 'OK', 'GENERATE', {});
+        const afterTransition = await new StateManager(f.stateDir, f.taskId, f.wsDir).load();
+        assert.ok(afterTransition);
+        eq(afterTransition.currentState, 'GENERATE');
+        eq(afterTransition.phase, 'running');
+    });
+    await ta('P1-⑥：currentState: "BOGUS" → load 成功并带 corruptionFlags', async () => {
+        const f = await p1Fixture('bogus-state');
+        await f.manager.init('p1');
+        await f.manager.update((s) => { s.currentState = 'BOGUS'; });
+        const loaded = await new StateManager(f.stateDir, f.taskId, f.wsDir).load();
+        assert.ok(loaded);
+        assert.ok(Array.isArray(loaded.corruptionFlags));
+        assert.ok(loaded.corruptionFlags.some((flag) => flag.includes('currentState')));
+    });
+    await ta('P1-⑦：phase: "weird" → load 成功并带 corruptionFlags', async () => {
+        const f = await p1Fixture('bad-phase');
+        await f.manager.init('p1');
+        await f.manager.update((s) => { s.phase = 'weird'; });
+        const loaded = await new StateManager(f.stateDir, f.taskId, f.wsDir).load();
+        assert.ok(loaded);
+        assert.ok(loaded.corruptionFlags.some((flag) => flag.includes('phase')));
+    });
+    await ta('P1-⑧：update() 后落盘 JSON 不含 corruptionFlags（@transient）', async () => {
+        const f = await p1Fixture('no-flags');
+        await f.manager.init('p1');
+        await f.manager.update((s) => { s.currentState = 'BOGUS'; });
+        const loaded = await f.manager.load();
+        assert.ok(loaded.corruptionFlags.length > 0);
+        await f.manager.update((s) => { s.round = 2; });
+        const raw = JSON.parse(await fs.readFile(p1StateFilePath(f.stateDir, f.taskId, f.wsDir), 'utf8'));
+        assert.equal(Object.prototype.hasOwnProperty.call(raw, 'corruptionFlags'), false);
+        eq(raw.round, 2);
+    });
+    await ta('P1-⑨：连续两次 load 对 BOGUS 幂等返回 flags', async () => {
+        const f = await p1Fixture('idempotent');
+        await f.manager.init('p1');
+        await f.manager.update((s) => { s.currentState = 'BOGUS'; });
+        const first = await f.manager.load();
+        const second = await f.manager.load();
+        assert.ok(first.corruptionFlags.length > 0);
+        eq(second.corruptionFlags, first.corruptionFlags);
+    });
+    await ta('P1-⑩：flags 非空 → 写 NEED_HUMAN/terminal → 再 load flags 为空', async () => {
+        const f = await p1Fixture('repair');
+        await f.manager.init('p1');
+        await f.manager.update((s) => { s.currentState = 'BOGUS'; });
+        const broken = await f.manager.load();
+        assert.ok(broken.corruptionFlags.length > 0);
+        await f.manager.update((s) => {
+            s.currentState = 'NEED_HUMAN';
+            s.phase = 'terminal';
+            s.status = 'NEED_HUMAN';
+        });
+        const repaired = await f.manager.load();
+        assert.ok(repaired);
+        assert.equal(repaired.corruptionFlags, undefined);
+    });
+    await ta('P1-⑪：rollbackPoint.foundationAtStart 非数组 → corruptionFlags', async () => {
+        const f = await p1Fixture('foundation');
+        await f.manager.init('p1');
+        await f.manager.update((s) => {
+            s.rollbackPoint = {
+                mode: 'workspace', ref: 'x', capturedAt: new Date().toISOString(),
+                foundationAtStart: 'not-an-array',
+            };
+        });
+        const loaded = await new StateManager(f.stateDir, f.taskId, f.wsDir).load();
+        assert.ok(loaded);
+        assert.ok(loaded.corruptionFlags.some((flag) => flag.includes('foundationAtStart')));
+    });
+
     const makeDefaultHostServices = () => ({
         agentPresets: { register: async () => () => {} },
         subagents: {
