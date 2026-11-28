@@ -1924,5 +1924,97 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
     await fs.rm(tmpRoot, { recursive: true, force: true });
 }
 
+const P0_STATES = [
+    'INIT', 'SANDBOX_CHECK', 'CAPTURE_ROLLBACK', 'GENERATE', 'MERGE', 'PRE_TEST_SNAPSHOT',
+    'TEST', 'RECONCILE', 'REVIEW', 'HUMAN_GATE', 'NEED_HUMAN',
+];
+const P0_REASON_CODES = [
+    'OK', 'WRITER_FAILED', 'PARSE_FAILED', 'SECRET_HIT', 'TEST_FAILED', 'REJECTED',
+    'REVIEWER_FAILED', 'REVIEW_INCOMPLETE', 'ZERO_REVIEW', 'REVIEW_READ_FAILED',
+    'SUSPICIOUS_SIGNAL', 'RECONCILE_FAILED', 'REVALIDATION_FAILED', 'SNAPSHOT_FAILED',
+    'ROLLBACK_CAPTURE_FAILED', 'SANDBOX_BLOCKED', 'ABORTED', 'FATAL',
+];
+const P0_OUTPUT_KEYS = new Set([
+    'baseFiles', 'finalFiles', 'sandboxPlan', 'runner',
+    'rollbackPointCaptured', 'sandboxDisabledByConsent',
+]);
+
+class IllegalStepOutputError extends Error {
+    constructor(key) {
+        super(`非法 StepOutput 键：${key}`);
+        this.name = 'IllegalStepOutputError';
+    }
+}
+
+function assertOutputKeys(output, state = null) {
+    for (const key of Object.keys(output)) {
+        if (key === 'resultMessage' && state === 'HUMAN_GATE') continue;
+        if (!P0_OUTPUT_KEYS.has(key)) throw new IllegalStepOutputError(key);
+    }
+    return output;
+}
+
+function validateStepResult(result, state) {
+    assert.ok(result && typeof result === 'object' && !Array.isArray(result), 'StepResult 必须是对象');
+    assert.ok(result.output && typeof result.output === 'object' && !Array.isArray(result.output),
+        'StepResult.output 必须是对象');
+    assert.equal(typeof result.reasonCode, 'string', 'reasonCode 必须是字符串');
+    assert.ok(P0_REASON_CODES.includes(result.reasonCode), `未知 reasonCode：${result.reasonCode}`);
+    assert.equal(typeof result.success, 'boolean', 'success 必须是 boolean');
+    assert.equal(result.success, state === 'HUMAN_GATE' && result.reasonCode === 'OK',
+        `success 与 (state=${state}, reasonCode=${result.reasonCode}) 不一致`);
+    assertOutputKeys(result.output, state);
+    return result;
+}
+
+t('P0：State 无 ABORTED，ReasonCode 含 ABORTED', () => {
+    assert.equal(P0_STATES.includes('ABORTED'), false);
+    assert.equal(P0_REASON_CODES.includes('ABORTED'), true);
+    assert.equal(P0_STATES.length, 11);
+    assert.equal(P0_REASON_CODES.length, 18);
+});
+
+t('P0：非法 StepResult 被断言拒绝', () => {
+    throws(() => validateStepResult({ output: {} }, 'HUMAN_GATE'), '缺 reasonCode/success');
+    throws(() => validateStepResult({ output: {}, reasonCode: 'NOT_A_CODE', success: true }, 'HUMAN_GATE'), '未知 reasonCode');
+    throws(() => validateStepResult({ output: null, reasonCode: 'OK', success: true }, 'HUMAN_GATE'), 'output 非对象');
+    throws(() => validateStepResult({ output: {}, reasonCode: 'OK', success: 'yes' }, 'HUMAN_GATE'), 'success 非 boolean');
+    throws(() => validateStepResult({ output: { success: true }, reasonCode: 'OK', success: true }, 'HUMAN_GATE'), 'output 含 success');
+});
+
+t('P0：success 仅 HUMAN_GATE + OK 为 true', () => {
+    validateStepResult({ output: {}, reasonCode: 'OK', success: true }, 'HUMAN_GATE');
+    throws(() => validateStepResult({ output: {}, reasonCode: 'OK', success: true }, 'TEST'));
+    throws(() => validateStepResult({ output: {}, reasonCode: 'FATAL', success: true }, 'HUMAN_GATE'));
+    throws(() => validateStepResult({ output: {}, reasonCode: 'OK', success: false }, 'HUMAN_GATE'));
+    validateStepResult({ output: {}, reasonCode: 'ABORTED', success: false }, 'NEED_HUMAN');
+});
+
+t('P0：StepOutput 非法键抛 IllegalStepOutputError', () => {
+    assertOutputKeys({
+        baseFiles: new Map(), finalFiles: null, sandboxPlan: {}, runner: {},
+        rollbackPointCaptured: false, sandboxDisabledByConsent: false,
+    });
+    assertOutputKeys({ resultMessage: 'done' }, 'HUMAN_GATE');
+    assert.throws(() => assertOutputKeys({ success: true }), IllegalStepOutputError);
+    assert.throws(() => assertOutputKeys({ resultMessage: 'x' }), IllegalStepOutputError);
+    assert.throws(() => assertOutputKeys({ feedback: 'x' }), IllegalStepOutputError);
+    assert.throws(() => assertOutputKeys({ diagnostics: {} }), IllegalStepOutputError);
+    assert.throws(() => assertOutputKeys({ nope: 1 }), IllegalStepOutputError);
+});
+
+t('P0：diagnostics / feedback 任意键不触发 IllegalStepOutputError', () => {
+    const result = {
+        output: { finalFiles: null, rollbackPointCaptured: true },
+        diagnostics: { any: 1, nested: { ok: true }, detail: 'detail' },
+        feedback: '需要修正',
+        reasonCode: 'TEST_FAILED',
+        success: false,
+    };
+    validateStepResult(result, 'TEST');
+    eq(Object.keys(result.output), ['finalFiles', 'rollbackPointCaptured']);
+    assertOutputKeys(result.output);
+});
+
 console.log(`\n结果：${pass} 通过，${fail} 失败`);
 process.exit(fail > 0 ? 1 : 0);
