@@ -1,6 +1,6 @@
 /// <reference lib="es2015.collection" />
 
-/** 2.0.0 P0 契约 + P3 运行态扩展。 */
+/** 2.0.0 类型契约。 */
 
 /** 无 ABORTED：用户取消走 ReasonCode.ABORTED → NEED_HUMAN。 */
 export type State =
@@ -15,7 +15,7 @@ export type ReasonCode =
     | 'RECONCILE_FAILED' | 'REVALIDATION_FAILED' | 'SNAPSHOT_FAILED'
     | 'ROLLBACK_CAPTURE_FAILED' | 'SANDBOX_BLOCKED' | 'ABORTED' | 'FATAL';
 
-/** P0 只冻结可读 kind；P1 收紧。 */
+/** 只冻结可读 kind。 */
 export interface ExecutionPolicy {
     readonly kind: 'host' | 'docker' | 'blocked';
 }

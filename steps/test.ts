@@ -3,7 +3,16 @@ import type { DacwStepContext, StepOutcome } from './shared';
 export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
     const { log, sniffTestCommand } = ctx.host;
     log.progress('运行机测试中...');
-    const sniffed = sniffTestCommand(ctx.workspaceDir);
+    let sniffed: { command: string; args: string[] };
+    try {
+        sniffed = sniffTestCommand(ctx.workspaceDir);
+    } catch (e: any) {
+        const message = e?.message ?? String(e);
+        log.error(message);
+        await ctx.stateManager.update((s: any) => { s.lastError = message; });
+        const feedback = `[系统警告] ${message}。请补充 package.json 的 test 脚本或项目标记文件，或人工指定测试命令。`;
+        return { output: {}, reasonCode: 'TEST_FAILED', success: false, feedback, message };
+    }
     const testRun = await ctx.pipelineState.runner.run(sniffed.command, sniffed.args);
     await ctx.stateManager.update((s: any) => { s.testResult = testRun.output; });
     if (!testRun.success) {

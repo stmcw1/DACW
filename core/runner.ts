@@ -21,6 +21,38 @@ import {
 import type { ExecutionPolicy } from '../infra/sandbox';
 import { redactSecretsInText } from '../infra/secrets';
 
+/** 按项目标记/文件特征选择测试命令；无法确定时 fail-closed，不回退 npm。 */
+export function sniffTestCommand(workspaceDir: string): { command: string; args: string[] } {
+    const safeDir = path.resolve(workspaceDir);
+    if (fsSync.existsSync(path.join(safeDir, 'package.json'))) {
+        return { command: 'npm', args: ['run', 'test'] };
+    }
+    if (fsSync.existsSync(path.join(safeDir, 'requirements.txt'))
+        || fsSync.existsSync(path.join(safeDir, 'pyproject.toml'))
+        || fsSync.existsSync(path.join(safeDir, 'setup.py'))) {
+        return { command: 'pytest', args: ['-q'] };
+    }
+    if (fsSync.existsSync(path.join(safeDir, 'Cargo.toml'))) {
+        return { command: 'cargo', args: ['test', '--quiet'] };
+    }
+    if (fsSync.existsSync(path.join(safeDir, 'go.mod'))) {
+        return { command: 'go', args: ['test', './...'] };
+    }
+    let names: string[] = [];
+    try {
+        names = fsSync.readdirSync(safeDir, { withFileTypes: true })
+            .filter((entry) => entry.isFile())
+            .map((entry) => entry.name);
+    } catch { names = []; }
+    if (names.some((name) => /^test_.*\.py$/.test(name) || /.*_test\.py$/.test(name))) {
+        return { command: 'pytest', args: ['-q'] };
+    }
+    if (names.includes('test.js')) {
+        return { command: 'node', args: ['test.js'] };
+    }
+    throw new Error('DACW 无法自动探测测试命令，且工作区无 package.json，请人工指定测试命令');
+}
+
 export interface RunResult {
     success: boolean;
     exitCode: number | null;

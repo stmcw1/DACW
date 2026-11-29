@@ -25,6 +25,7 @@ export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
             reasonCode: 'SNAPSHOT_FAILED',
             success: false,
             message: `无法建立测试前快照（工作区不可完整枚举），需人工介入：${e.message}`,
+            diagnostics: { detail: `工作区枚举失败：${e.message}` },
         };
     }
     const baselineMismatch: string[] = [];
@@ -46,5 +47,6 @@ export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
         reasonCode: 'SNAPSHOT_FAILED',
         success: false,
         message: `写入后的工作区与基线不一致（${baselineMismatch.length} 个文件），需人工介入：${detail}`,
+        diagnostics: { detail },
     };
 }

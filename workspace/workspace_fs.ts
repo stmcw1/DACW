@@ -86,12 +86,10 @@ export async function resolveInsideWorkspaceReal(workspaceDir: string, relPath: 
 
 /** 写入工作区文件：词法越权拦截 + realpath/逐段符号链接校验 + 真实父目录复核。 */
 export async function safeWriteFile(workspaceDir: string, relativeFilePath: string, content: string) {
-    // 词法校验（防 `../`）+ 高危目录拦截
     if (touchesRiskyDir(relativeFilePath)) {
         throw new Error(`[安全拦截] 禁止修改受保护目录（.git / node_modules）：${relativeFilePath}`);
     }
 
-    // 真实路径 + 逐段符号链接校验（必须在 mkdir 之前）
     const { root, target: targetPath } = await resolveInsideWorkspaceReal(workspaceDir, relativeFilePath);
 
     const parentDir = path.dirname(targetPath);

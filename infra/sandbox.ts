@@ -16,10 +16,6 @@ export const SANDBOX_MODES = ['auto', 'docker', 'host'] as const;
 export type SandboxMode = (typeof SANDBOX_MODES)[number];
 
 export interface SandboxConfig {
-    /**
-     * host（默认）：宿主直执；auto：Docker 可用则容器化，不可用交互确认降级；
-     * docker：强制容器，不可用拒绝运行。
-     */
     mode: SandboxMode;
     /** 容器镜像；空串表示按测试命令自动选择官方镜像。 */
     image: string;
@@ -154,7 +150,6 @@ export function normalizeSandboxConfig(raw: unknown, warnings: string[], prefix:
     };
 }
 
-/** 按测试命令选择默认官方镜像（仅当 config.sandbox.image 为空时）。 */
 export function defaultImageForCommand(command: string): string {
     switch (command) {
         case 'python':
