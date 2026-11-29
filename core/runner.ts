@@ -17,9 +17,9 @@ import {
     defaultImageForCommand,
     newContainerName,
     resolveDockerExecutable,
-} from './sandbox';
-import type { ExecutionPolicy } from './sandbox';
-import { redactSecretsInText } from './secrets';
+} from '../infra/sandbox';
+import type { ExecutionPolicy } from '../infra/sandbox';
+import { redactSecretsInText } from '../infra/secrets';
 
 export interface RunResult {
     success: boolean;

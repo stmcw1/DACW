@@ -1,7 +1,7 @@
 import * as fsSync from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
-import { diffDigest, enumerateWorkspace, fingerprintProtectedDirs, safeReadBufferForReview, safeReadForReview } from '../workspace_fs';
+import { diffDigest, enumerateWorkspace, fingerprintProtectedDirs, safeReadBufferForReview, safeReadForReview } from '../workspace/workspace_fs';
 import type { DacwStepContext, StepOutcome } from './shared';
 
 export async function run(ctx: DacwStepContext): Promise<StepOutcome> {

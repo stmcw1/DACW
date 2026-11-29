@@ -150,7 +150,7 @@ node build.mjs        # dist/ is generated with Node built-in type stripping; no
 node selftest.mjs     # run build + selftest before submitting changes
 ```
 
-Project layout: `plugin.ts` (Host half), `index.ts` (orchestrator), `runner.ts` (runner), `sandbox.ts` (sandbox policy), `secrets.ts` (secret detection/redaction), `state_manager.ts` (state). Diagram: [docs/dacw-workflow.html](docs/dacw-workflow.html). Config defaults live in `DEFAULT_PLUGIN_CONFIG` (`plugin.ts`) and `DEFAULT_SANDBOX_CONFIG` (`sandbox.ts`); `cordis.patch.yml` can override each field. Experimental project; interfaces and behavior may change.
+Project layout: `plugin.ts` (Host half), `index.ts` (orchestrator), `core/runner.ts` (runner), `infra/sandbox.ts` (sandbox policy), `infra/secrets.ts` (secret detection/redaction), `core/state_manager.ts` (state). Diagram: [docs/dacw-workflow.html](docs/dacw-workflow.html). Config defaults live in `DEFAULT_PLUGIN_CONFIG` (`plugin.ts`) and `DEFAULT_SANDBOX_CONFIG` (`infra/sandbox.ts`); `cordis.patch.yml` can override each field. Experimental project; interfaces and behavior may change.
 
 ## Status
 

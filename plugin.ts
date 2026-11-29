@@ -7,11 +7,11 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { apply as createEngine, resolveEngineOptions } from './index';
-import { rollbackTask } from './rollback';
-import type { RollbackExecutionInfo } from './rollback';
-import { isValidWorkspaceMarker, WORKSPACE_MARKER_MANAGED_BY } from './marker';
-import { DEFAULT_SANDBOX_CONFIG, normalizeSandboxConfig, parseSandboxConsentAnswer } from './sandbox';
-import type { SandboxConfig, SandboxConsentRequest, SandboxConsentResult } from './sandbox';
+import { rollbackTask } from './workspace/rollback';
+import type { RollbackExecutionInfo } from './workspace/rollback';
+import { isValidWorkspaceMarker, WORKSPACE_MARKER_MANAGED_BY } from './workspace/marker';
+import { DEFAULT_SANDBOX_CONFIG, normalizeSandboxConfig, parseSandboxConsentAnswer } from './infra/sandbox';
+import type { SandboxConfig, SandboxConsentRequest, SandboxConsentResult } from './infra/sandbox';
 
 const PLUGIN_VERSION = '1.1.2';
 const WRITER_PRESET_ID = 'dacw-writer';

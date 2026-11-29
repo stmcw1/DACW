@@ -10,7 +10,10 @@ const root = path.dirname(fileURLToPath(import.meta.url));
 const outDir = path.join(root, 'dist');
 
 const SOURCES = [
-  'index.ts', 'runner.ts', 'sandbox.ts', 'secrets.ts', 'state_manager.ts', 'marker.ts', 'lock.ts', 'workspace_fs.ts', 'rollback.ts', 'plugin.ts',
+  'index.ts', 'core/state_manager.ts', 'core/lock.ts', 'core/runner.ts',
+  'infra/sandbox.ts', 'infra/secrets.ts',
+  'workspace/marker.ts', 'workspace/workspace_fs.ts', 'workspace/rollback.ts',
+  'plugin.ts', 'contract_checks.ts',
   'steps/shared.ts', 'steps/sandbox_check.ts', 'steps/capture_rollback.ts', 'steps/generate.ts', 'steps/secret_scan.ts',
   'steps/merge.ts', 'steps/pre_test_snapshot.ts', 'steps/test.ts', 'steps/reconcile.ts', 'steps/review.ts', 'steps/human_gate.ts',
 ];
@@ -40,13 +43,13 @@ for (const file of SOURCES) {
 // 生成后立即 import 一次：构建期暴露坏模块，而不是等到宿主激活时。
 const engine = await import(pathToFileURL(path.join(outDir, 'index.js')));
 const plugin = await import(pathToFileURL(path.join(outDir, 'plugin.js')));
-const secrets = await import(pathToFileURL(path.join(outDir, 'secrets.js')));
+const secrets = await import(pathToFileURL(path.join(outDir, 'infra', 'secrets.js')));
 
 for (const name of ['scanWriterOutputForSecrets', 'redactSecretsInText']) {
-  if (typeof secrets[name] !== 'function') throw new Error(`build: dist/secrets.js does not export ${name}()`);
+  if (typeof secrets[name] !== 'function') throw new Error(`build: dist/infra/secrets.js does not export ${name}()`);
 }
 if (!Array.isArray(secrets.SECRET_PATTERNS) || secrets.SECRET_PATTERNS.length !== 5) {
-  throw new Error('build: dist/secrets.js must export 5 SECRET_PATTERNS');
+  throw new Error('build: dist/infra/secrets.js must export 5 SECRET_PATTERNS');
 }
 
 for (const name of ['apply', 'parseWriterDelta', 'mergeDelta', 'parseReviewVerdict', 'enumerateWorkspace', 'fingerprintProtectedDirs', 'diffDigest', 'isSensitiveReviewFile', 'scanWriterOutputForSecrets', 'captureRollbackPoint', 'rollbackTask', 'isValidWorkspaceMarker']) {

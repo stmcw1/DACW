@@ -1,7 +1,7 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as crypto from 'crypto';
-import type { State, ReasonCode } from './types';
+import type { State, ReasonCode } from '../types';
 
 export type StateChecksumFn = (body: string) => string;
 

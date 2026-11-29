@@ -12,15 +12,15 @@ const execFileAsync = promisify(execFile);
 
 const engine = await import('./dist/index.js');
 const plugin = await import('./dist/plugin.js');
-const sandbox = await import('./dist/sandbox.js');
-const runnerModule = await import('./dist/runner.js');
-const secretsModule = await import('./dist/secrets.js');
+const sandbox = await import('./dist/infra/sandbox.js');
+const runnerModule = await import('./dist/core/runner.js');
+const secretsModule = await import('./dist/infra/secrets.js');
 const generateStep = await import('./dist/steps/generate.js');
 const secretScanStep = await import('./dist/steps/secret_scan.js');
 const humanGateStep = await import('./dist/steps/human_gate.js');
 const mergeStep = await import('./dist/steps/merge.js');
 const sandboxCheckStep = await import('./dist/steps/sandbox_check.js');
-const lockModule = await import('./dist/lock.js');
+const lockModule = await import('./dist/core/lock.js');
 const { TaskLock, LOCK_TTL_MS } = lockModule;
 
 const { redactSecretsInText } = secretsModule;
@@ -37,7 +37,7 @@ const {
     parseModelSpec, matchModelInCatalogue, formatModelLabel, formatInheritLabel, DEFAULT_PLUGIN_CONFIG,
     restrictChildTools, runSubagentChat, apply: applyPlugin,
 } = plugin;
-const { StateManager } = await import('./dist/state_manager.js');
+const { StateManager } = await import('./dist/core/state_manager.js');
 const {
     normalizeSandboxConfig, buildDockerRunArgv, defaultImageForCommand, describePolicy, DEFAULT_SANDBOX_CONFIG,
     buildSandboxConsentRequest, parseSandboxConsentAnswer,

@@ -8,5 +8,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "files": ["types.ts", "state_manager.ts", "index.ts"]
+  "files": ["types.ts", "core/state_manager.ts", "contract_checks.ts", "index.ts"]
 }
