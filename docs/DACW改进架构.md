@@ -1,10 +1,6 @@
-# DACW 2.0.0 架构蓝图（竣工版）
+# DACW 2.0.0 架构蓝图
 
-> 本文档已从 v10「施工推演」改写为「现状说明」。
-> 2.0.0 的 engine 重构已完成；版本号 / CHANGELOG 位于 `2.0.0-release` 工作区（未提交、未打 tag）。
-> 当前基线：`2.0.0` 分支 `4e4b66f`，189 项 selftest 全绿。
-
-## 1. 版本策略（保留）
+## 1. 版本策略
 
 | 版本 | 性质 | 内容 |
 |---|---|---|
@@ -109,7 +105,7 @@ Step 执行
 
 ### 3.1 目录重构（core / workspace / infra）
 
-v10 只规划了根目录文件 + `steps/`；实际按职责域进一步拆为：
+架构只规划了根目录文件 + `steps/`；实际按职责域进一步拆为：
 
 - `core/`：状态、锁、运行机——与「任务生命周期」强相关。
 - `workspace/`：文件系统安全、回滚、标记——与「工作区内容」强相关。
@@ -181,20 +177,3 @@ v10 P4 要求 `phase: 'running'` 重启转 `NEED_HUMAN`，但未写识别位置�
 | P4 | 边界测试 + 崩溃恢复 | #28 |
 | P5 | 旁路事件 + 跨进程锁 | #29 |
 | 结构 | `core/workspace/infra` 重组 | #30 |
-
-2.0.0 版本号、README/EN 测试数、`CHANGELOG.md` 在 `2.0.0-release` 工作区准备中；尚未提交、未打 `v2.0.0` tag。
-
-## 7. 写给下一任
-
-- 当前 **189 项 selftest 全绿**；改动主干前先跑：
-
-  ```bash
-  npx tsc --noEmit -p .
-  node build.mjs
-  node selftest.mjs
-  ```
-
-- 不要破坏这些不变量：工作区 === 基线合并集；越权/地基删除拦截；测试先于审查；审查对象 === 最终交付物；所有终止收敛到 `NEED_HUMAN`；`success` 仅 HUMAN_GATE+OK。
-- `PipelineState` 的 transient 字段不要落盘；`Step` 不修改 `ctx.pipelineState`；`steps` 不 import `index`。
-- 1.x state 不兼容是既定策略，不要为旧任务加迁移旁路。
-- 发布前 checklist：版本号、README/EN 测试数与 breaking 说明、`CHANGELOG.md`、`v2.0.0` tag、release 正文中的「旧任务无法回滚」。

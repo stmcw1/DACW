@@ -4,11 +4,11 @@
 
 ## Experimental status
 
-DACW is an experimental developer-preview plugin. It has not undergone a security audit and must not be used in production. It executes model-generated code and commands (npm / pytest / cargo / go etc.); wrong model output, defects, misconfiguration or malicious input may damage the host, leak data, or cause other unintended effects.
+DACW is an experimental developer-preview plugin. It has not undergone a security audit and must not be used in production. It executes model-generated code and commands (npm / pytest / cargo / go / node test.js etc.); wrong model output, defects, misconfiguration or malicious input may damage the host, leak data, or cause other unintended effects.
 
 ## Execution order and the limits of review (important)
 
-DACW runs: writer writes files → runner executes tests → reviewer audits → human gate.
+DACW runs (orchestrated by the 10-Step state machine in 2.0.0): writer emits a changeset → merge/rollback point → pre-test snapshot → runner executes tests → reconciliation → reviewer audit → human gate.
 
 - **Tests execute before any review.** By the time the reviewer (model or human) sees the code, it has already run once. Review is a *detective* control (it detects problems that already happened), **not a preventive control** (it does not stop execution).
 - **Child tool isolation is not a code-execution security boundary.** It only constrains whether the writer/reviewer subagents can call host tools; it does not constrain the test subprocesses spawned by the runner.
@@ -23,6 +23,7 @@ DACW runs: writer writes files → runner executes tests → reviewer audits →
 - **Cross-process lock**: `stateDir/locks/{sanitizedTaskId}.lock`, acquired with `O_EXCL`; conflicts fail closed. A lock older than 10 minutes is treated as a leftover and may be overwritten. A killed process or failed `unlink` can leave a stale lock, blocking the same task until the TTL expires.
 - **Lock granularity**: the lock path uses only the taskId; the same taskId in different workspaces under the same `stateDir` will be treated as a conflict.
 - **Side-channel events**: listener exceptions are caught and ignored; they never affect success / resultMessage.
+- **Test command detection is fail-closed**: the runner selects the command from `package.json` / project markers / `test_*.py` / `*_test.py` / `test.js`; when it cannot decide, the Step returns `TEST_FAILED` with a clear message instead of falling back to `npm run test`.
 
 ## Post-test reconciliation (review target === final deliverable)
 
@@ -41,7 +42,7 @@ Before returning success, a final consistency assertion is enforced: `postDigest
 
 **Review completeness is likewise fail-closed.** When review input is truncated by a character cap (single file or total input), `reviewTruncated` is set; when a lockfile is sent only as a SHA256 digest it counts as not semantically reviewed (`reviewPartial`, with integrity guaranteed by the pre/post-test digest reconciliation). Under the default configuration neither path may pass: `success` is always false and the run goes to the human gate, with a report listing unreviewed files, per-file truncation positions and the total input cap. The only escape hatch is explicitly setting `allowTruncatedReview: true`: truncated/digest-only reviews may then pass, but the message is flagged as a security downgrade, `files` marks the unreviewed items and the log warns — **an explicit choice that lowers the security guarantee**, off by default.
 
-**Sensitive files are not sent to model review by default.** Files recognised by name (`.env` / `.env.*` / `*.pem` / `*.key` / `*.p12` / `*.pfx` / `id_rsa*` / `credentials*` / `secrets*` / `.npmrc` / `.netrc` etc.) never enter the review input (their content is not sent to the model), but they are still delivered and kept in the `files` manifest; the `message` lists the excluded files and they must be reviewed manually before merging. The F3 consistency assertion verifies coverage completeness as `iteratedKeys ∪ reviewExcluded === postDigest.keys()`. **Zero reviews never pass**: if every deliverable file is excluded by the sensitive rule (`iteratedKeys.length === 0`), the workflow returns `success:false` and goes to the human gate with the message "no file was sent to model review; all require manual confirmation". The excluded list is also persisted in the state file's `reviewExcluded` field for audit traceability.
+**Sensitive files are not sent to model review by default.** Files recognised by name (`.env` / `.env.*` / `*.pem` / `*.key` / `*.p12` / `*.pfx` / `id_rsa*` / `credentials*` / `secrets*` / `.npmrc` / `.netrc` etc.) never enter the review input (their content is not sent to the model), but they are still delivered and kept in the `files` manifest; the `message` lists the excluded files and they must be reviewed manually before merging. The consistency assertion verifies coverage completeness as `iteratedKeys ∪ reviewExcluded === postDigest.keys()`. **Zero reviews never pass**: if every deliverable file is excluded by the sensitive rule (`iteratedKeys.length === 0`), the workflow returns `success:false` and goes to the human gate with the message "no file was sent to model review; all require manual confirmation". The excluded list is also persisted in the state file's `reviewExcluded` field for audit traceability.
 
 Differences go straight to the human gate instead of back to the writer for three reasons: test-time changes are not the writer's output, so the writer cannot see or explain them; they usually signal test-side injection/tampering or a broken test design and need human adjudication of the actual state; and sending them back would let the next round overwrite the evidence.
 
@@ -65,7 +66,7 @@ With the default host mode (or when the user confirms disabling the sandbox unde
 
 ## Key boundaries
 
-- **Independent workspace (version-control isolation only; test execution still runs with host-user privileges)**: DACW reads, writes and resets files only inside the designated workspace, never modifying the main branch or other directories; this is version-control-level isolation, not execution isolation.
+- **Independent workspace (version-control isolation only; test execution still runs with host-user privileges)**: DACW reads, writes and resets project files only inside the designated workspace; task state and rollback backups are written to `stateDir` (default `os.tmpdir()/dacw-state`). It does not modify the main branch, the DSH profile or other project directories; this is version-control-level isolation, not execution isolation.
 - **Execution isolation is off by default (boundary declaration #9)**: tests run writer-produced code with host-user privileges; container isolation is an optional hardening (enabled only when `sandbox.mode: "auto"`/`"docker"` is set explicitly).
 - The plugin runs inside the DSH Host process and reads/writes the workspace and state files through `node:fs`, outside the DSH session file sandbox; effective file permissions are those of the system account running the Harness.
 - Writer/reviewer are real subagent sessions (visible in the profile); with an explicitly configured model, the task description and workspace code are sent to the selected model provider.
