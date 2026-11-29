@@ -43,7 +43,8 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=24.9"
+    "node": ">=24.9",
+    "dsh": ">=0.2.2-rc.5"
   },
   "scripts": {
     "build": "node build.mjs",
