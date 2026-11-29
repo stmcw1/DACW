@@ -22,6 +22,8 @@ const {
     parseWriterDelta, parseReviewVerdict, mergeDelta, resolveEngineOptions, DEFAULT_ENGINE_OPTIONS,
     enumerateWorkspace, diffDigest, fingerprintProtectedDirs, isSensitiveReviewFile, scanWriterOutputForSecrets,
     captureRollbackPoint, rollbackTask,
+    mergeAndRebuild, convertToWorkflowState, nextStateFor, assertStepResult, runStateMachine,
+    IllegalStepOutputError, IllegalStepResultError, IllegalTransitionError,
 } = engine;
 const {
     normalizePluginConfig, extractTextBlocks, buildActivationSpec, isValidWorkspaceMarker, prepareWorkspace,
@@ -2089,13 +2091,6 @@ const P0_OUTPUT_KEYS = new Set([
     'rollbackPointCaptured', 'sandboxDisabledByConsent',
 ]);
 
-class IllegalStepOutputError extends Error {
-    constructor(key) {
-        super(`非法 StepOutput 键：${key}`);
-        this.name = 'IllegalStepOutputError';
-    }
-}
-
 function assertOutputKeys(output, state = null) {
     for (const key of Object.keys(output)) {
         if (key === 'resultMessage' && state === 'HUMAN_GATE') continue;
@@ -2166,5 +2161,150 @@ t('P0：diagnostics / feedback 任意键不触发 IllegalStepOutputError', () =>
     assertOutputKeys(result.output);
 });
 
-console.log(`\n结果：${pass} 通过，${fail} 失败`);
-process.exit(fail > 0 ? 1 : 0);
+const P3_PIPELINE = () => ({
+    baseFiles: new Map(),
+    finalFiles: null,
+    sandboxPlan: { kind: 'host' },
+    runner: {},
+    rollbackPointCaptured: false,
+    sandboxDisabledByConsent: false,
+    resultMessage: null,
+    success: false,
+    writerDelta: null,
+    preDigest: null,
+    preProtected: null,
+    postDigest: null,
+    postProtected: null,
+    review: null,
+});
+
+await ta('P3：runStateMachine 主干 ≤50 行', async () => {
+    const src = await fs.readFile(path.join(import.meta.dirname, 'index.ts'), 'utf8');
+    const start = src.indexOf('export async function runStateMachine');
+    const open = src.indexOf('{', start);
+    let depth = 0;
+    let close = -1;
+    for (let i = open; i < src.length; i += 1) {
+        if (src[i] === '{') depth += 1;
+        else if (src[i] === '}') { depth -= 1; if (depth === 0) { close = i; break; } }
+    }
+    const body = src.slice(open + 1, close).split('\n')
+        .filter((line) => line.trim() && !line.trim().startsWith('//')).length;
+    assert.ok(body <= 50, `runStateMachine 主干 ${body} 行`);
+});
+
+await ta('P3：mergeAndRebuild 拒绝 success/resultMessage/未知键，返回新对象', async () => {
+    const base = P3_PIPELINE();
+    const next = mergeAndRebuild(base, { baseFiles: new Map([['main.js', 'x']]) });
+    assert.notEqual(next, base);
+    assert.equal(base.baseFiles.size, 0);
+    assert.equal(next.baseFiles.get('main.js'), 'x');
+    assert.throws(() => mergeAndRebuild(base, { success: true }), IllegalStepOutputError);
+    assert.throws(() => mergeAndRebuild(base, { resultMessage: 'x' }), IllegalStepOutputError);
+    assert.throws(() => mergeAndRebuild(base, { nope: 1 }), IllegalStepOutputError);
+    assert.throws(() => mergeAndRebuild(base, { feedback: 'x' }), IllegalStepOutputError);
+    assert.throws(() => mergeAndRebuild(base, { diagnostics: {} }), IllegalStepOutputError);
+    assert.equal('feedback' in base, false);
+    assert.equal('diagnostics' in base, false);
+});
+
+await ta('P3：convertToWorkflowState 只映射 baseFiles→writtenFiles', async () => {
+    const pipeline = P3_PIPELINE();
+    pipeline.baseFiles = new Map([['main.js', 'console.log(1);']]);
+    const partial = convertToWorkflowState(pipeline, DEFAULT_ENGINE_OPTIONS);
+    eq(Object.keys(partial), ['writtenFiles']);
+    assert.match(partial.writtenFiles, /main\.js/);
+    assert.equal('success' in partial, false);
+    assert.equal('finalFiles' in partial, false);
+});
+
+await ta('P3：迁移表（OK / 回边 / 终态 / 非法组合）', async () => {
+    eq(nextStateFor('INIT', 'OK'), 'SANDBOX_CHECK');
+    eq(nextStateFor('GENERATE', 'WRITER_FAILED'), 'GENERATE');
+    eq(nextStateFor('TEST', 'TEST_FAILED'), 'GENERATE');
+    eq(nextStateFor('REVIEW', 'REJECTED'), 'GENERATE');
+    eq(nextStateFor('REVIEW', 'REVALIDATION_FAILED'), 'NEED_HUMAN');
+    eq(nextStateFor('TEST', 'FATAL'), 'NEED_HUMAN');
+    assert.equal(nextStateFor('INIT', 'TEST_FAILED'), undefined);
+});
+
+await ta('P3：success 仅 HUMAN_GATE + OK 为 true', async () => {
+    assert.doesNotThrow(() => assertStepResult('HUMAN_GATE', { output: {}, reasonCode: 'OK', success: true }));
+    assert.throws(() => assertStepResult('SANDBOX_CHECK', { output: {}, reasonCode: 'OK', success: true }), IllegalStepResultError);
+    assert.throws(() => assertStepResult('HUMAN_GATE', { output: {}, reasonCode: 'OK', success: false }), IllegalStepResultError);
+});
+
+await ta('P3：rewriteCount 上限 → resultMessage=达到最大轮次', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p3-'));
+    const ws = path.join(base, 'ws');
+    const state = path.join(base, 'state');
+    await fs.mkdir(ws, { recursive: true });
+    try {
+        const execute = engine.apply({ chat: async () => { throw new Error('writer boom'); }, log: () => {} }, {
+            maxRounds: 1,
+            stateDir: state,
+        });
+        const result = await execute('p3-maxrounds', ws, 'task');
+        assert.equal(result.status, 'NEED_HUMAN');
+        assert.equal(result.success, false);
+        assert.match(result.message, /达到最大轮次 \(1\)，需人工介入/);
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P3：非法迁移拦截（未知状态抛 IllegalTransitionError）', async () => {
+    const run = {
+        state: { currentState: 'BOGUS', corruptionFlags: [], status: 'RUNNING', phase: 'running', lastError: null, round: 1, feedback: null },
+        pipeline: P3_PIPELINE(),
+        stateManager: { update: async () => {}, saveRunning: async () => {}, saveTransition: async () => {} },
+        options: DEFAULT_ENGINE_OPTIONS,
+        workspaceDir: path.join(os.tmpdir(), 'dacw-p3-illegal'),
+        taskId: 'p3-illegal',
+        startTime: 0,
+        conversation: { checkpoint() {}, discardSinceCheckpoint: async () => {} },
+        rewriteCount: 0,
+        host: {},
+    };
+    await assert.rejects(() => runStateMachine(run), IllegalTransitionError);
+});
+await ta('P3：corruptionFlags → NEED_HUMAN + resultMessage', async () => {
+    const run = {
+        state: { currentState: 'GENERATE', corruptionFlags: ['bad currentState'], status: 'RUNNING', phase: 'running', lastError: null, round: 1, feedback: null },
+        pipeline: P3_PIPELINE(),
+        stateManager: { update: async () => {}, saveRunning: async () => {}, saveTransition: async () => {} },
+        options: DEFAULT_ENGINE_OPTIONS,
+        workspaceDir: path.join(os.tmpdir(), 'dacw-p3-corrupt'),
+        taskId: 'p3-corrupt',
+        startTime: 0,
+        conversation: { checkpoint() {}, discardSinceCheckpoint: async () => {} },
+        rewriteCount: 0,
+        host: {},
+    };
+    await runStateMachine(run);
+    assert.equal(run.state.currentState, 'NEED_HUMAN');
+    assert.equal(run.state.phase, 'terminal');
+    assert.equal(run.pipeline.success, false);
+    assert.match(run.pipeline.resultMessage, /状态文件损坏.*需人工介入/);
+});
+await ta('P3：FATAL 异常 → resultMessage 写异常描述', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p3-fatal-'));
+    const ws = path.join(base, 'ws');
+    await fs.mkdir(ws, { recursive: true });
+    const originalRun = Runner.prototype.run;
+    Runner.prototype.run = async () => { throw new Error('boom-runner'); };
+    try {
+        const execute = engine.apply({
+            chat: async () => JSON.stringify({ changed: [{ file: 'main.js', code: 'console.log(1);' }], deleted: [] }),
+            log: () => {},
+        }, { maxRounds: 1, stateDir: path.join(base, 'state') });
+        const result = await execute('p3-fatal', ws, 'task');
+        assert.equal(result.success, false);
+        assert.match(result.message, /工作流异常终止：boom-runner/);
+    } finally {
+        Runner.prototype.run = originalRun;
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+console.log(`\n结果：${pass} 通过，${fail} 失败`);process.exit(fail > 0 ? 1 : 0);

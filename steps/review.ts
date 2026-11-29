@@ -2,14 +2,16 @@ import * as fsSync from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import { diffDigest, enumerateWorkspace, fingerprintProtectedDirs, safeReadBufferForReview, safeReadForReview } from '../workspace_fs';
-import { getRun, type DacwStepContext, type StepOutcome } from './shared';
+import type { DacwStepContext, StepOutcome } from './shared';
 
 export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
-    const r = getRun(ctx);
-    const { options, stateManager } = r;
-    const postDigest = r.postDigest!;
-    const postProtected = r.postProtected!;
-    r.log.progress('审查员代码审计中...');
+    const p = ctx.pipelineState;
+    const host = ctx.host;
+    const options = host.options;
+    const stateManager = ctx.stateManager;
+    const postDigest = p.postDigest!;
+    const postProtected = p.postProtected!;
+    host.log.progress('审查员代码审计中...');
 
     let actualCodes = '';
     let readFailed = false;
@@ -31,7 +33,7 @@ export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
         if (remaining > 200) actualCodes += chunk.slice(0, remaining) + '\n[...DACW 审查输入达到上限，后续内容已截断...]';
         else actualCodes += '\n[...DACW 审查输入达到上限，余下内容未送入审查...]';
         reviewTruncated = true;
-        r.log.error(`审查输入超过 ${options.reviewInputMaxChars} 字符上限，已截断；结论将附带人工确认提示。`);
+        host.log.error(`审查输入超过 ${options.reviewInputMaxChars} 字符上限，已截断；结论将附带人工确认提示。`);
         return false;
     };
     const appendReviewFile = (label: string, code: string): boolean => {
@@ -70,22 +72,22 @@ export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
         for (let i = 0; i < reviewKeys.length; i += 1) {
             const rel = reviewKeys[i];
             const relDisplay = rel.split(path.sep).join('/');
-            if (r.isSensitiveReviewFile(relDisplay)) {
+            if (host.isSensitiveReviewFile(relDisplay)) {
                 reviewExcluded.add(relDisplay);
-                r.log.error(`[审查排除] 敏感文件未送入模型审查：${relDisplay}（仍在交付清单中，请人工审阅）`);
+                host.log.error(`[审查排除] 敏感文件未送入模型审查：${relDisplay}（仍在交付清单中，请人工审阅）`);
                 continue;
             }
             iteratedKeys.push(rel);
-            if (r.lockReviewDigestSet.has(relDisplay)) continue;
+            if (host.lockReviewDigestSet.has(relDisplay)) continue;
             try {
                 const code = await safeReadForReview(ctx.workspaceDir, rel);
                 if (!appendReviewFile(relDisplay, code)) {
                     truncatedFiles.push(`${relDisplay}（受总输入上限 ${options.reviewInputMaxChars} 字符限制，未能完整送审）`);
                     const remainingKeys = reviewKeys.slice(i + 1).map((key) => key.split(path.sep).join('/'));
                     for (const key of remainingKeys) {
-                        if (r.isSensitiveReviewFile(key)) reviewExcluded.add(key);
+                        if (host.isSensitiveReviewFile(key)) reviewExcluded.add(key);
                     }
-                    unreviewedFiles.push(...remainingKeys.filter((key) => !r.isSensitiveReviewFile(key)));
+                    unreviewedFiles.push(...remainingKeys.filter((key) => !host.isSensitiveReviewFile(key)));
                     break;
                 }
                 reviewed.add(relDisplay);
@@ -97,7 +99,7 @@ export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
         }
 
         if (!readFailed) {
-            for (const f of r.foundationReviewFiles) {
+            for (const f of host.foundationReviewFiles) {
                 if (reviewed.has(f)) continue;
                 if (!fsSync.existsSync(path.join(path.resolve(ctx.workspaceDir), f))) continue;
                 try {
@@ -113,7 +115,7 @@ export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
                     break;
                 }
             }
-            for (const f of r.lockReviewDigestSet) {
+            for (const f of host.lockReviewDigestSet) {
                 if (!fsSync.existsSync(path.join(path.resolve(ctx.workspaceDir), f))) continue;
                 try {
                     const digest = crypto.createHash('sha256').update(await safeReadBufferForReview(ctx.workspaceDir, f)).digest('hex');
@@ -134,7 +136,7 @@ export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
 
     if (readFailed) {
         await stateManager.update((s: any) => { s.status = 'NEED_HUMAN'; s.lastError = `审查前读取文件失败：${readErrorMsg}`; });
-        r.log.error(`审查前读取文件失败，强制转人工：${readErrorMsg}`);
+        host.log.error(`审查前读取文件失败，强制转人工：${readErrorMsg}`);
         return {
             output: {},
             reasonCode: 'REVIEW_READ_FAILED',
@@ -152,18 +154,18 @@ export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
         const message = `本次无任何文件送模型审查，全部需人工确认（${excludedForAudit.length} 个敏感文件被排除：`
             + `${excludedForAudit.slice(0, 20).join(', ')}${excludedForAudit.length > 20 ? ' …' : ''}）。已拒绝 success:true。`;
         await stateManager.update((s: any) => { s.status = 'NEED_HUMAN'; s.lastError = message; });
-        r.log.error(message);
+        host.log.error(message);
         return { output: {}, reasonCode: 'ZERO_REVIEW', success: false, message };
     }
 
-    const reviewOutcome = await r.safeChat(
-        'reviewer-agent', r.reviewerPrompt,
-        `任务需求如下：\n${r.taskPrompt}\n\n本次工作区的所有代码文件如下：\n${actualCodes}`,
-        r.chatTimeoutForChars(actualCodes.length + r.taskPrompt.length), options.chatMaxAttempts);
+    const reviewOutcome = await host.safeChat(
+        'reviewer-agent', host.reviewerPrompt,
+        `任务需求如下：\n${host.taskPrompt}\n\n本次工作区的所有代码文件如下：\n${actualCodes}`,
+        host.chatTimeoutForChars(actualCodes.length + host.taskPrompt.length), options.chatMaxAttempts);
 
     if (!reviewOutcome.ok) {
         if (reviewOutcome.aborted) return { output: {}, reasonCode: 'ABORTED', success: false };
-        r.log.error('审查接口异常，打回重写。');
+        host.log.error('审查接口异常，打回重写。');
         const feedback = '[系统警告] 上一轮审查接口异常，请按输出协议 v2 输出本轮变更。';
         return { output: {}, reasonCode: 'REVIEWER_FAILED', success: false, feedback };
     }
@@ -171,21 +173,21 @@ export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
     const reviewResult = reviewOutcome.text;
     await stateManager.update((s: any) => { s.reviewResult = reviewResult; });
 
-    const parsedVerdict = r.parseReviewVerdict(reviewResult);
+    const parsedVerdict = host.parseReviewVerdict(reviewResult);
     if (parsedVerdict === null) {
-        r.log.error('审查输出不是合法裁决 JSON，按 REJECTED 处理，打回重写。');
+        host.log.error('审查输出不是合法裁决 JSON，按 REJECTED 处理，打回重写。');
         const feedback = '[系统警告] 审查者输出格式非法，必须为 JSON {"verdict":"PASS"|"REJECTED"}，请修复后重新提交。';
         return { output: {}, reasonCode: 'REJECTED', success: false, feedback };
     }
     if (parsedVerdict.verdict === 'REJECTED') {
-        r.log.error('审查未通过（REJECTED），打回重写。');
+        host.log.error('审查未通过（REJECTED），打回重写。');
         const feedback = `[上一轮审查未通过（REJECTED），请修复]\n问题清单：${JSON.stringify(parsedVerdict.reasons)}\n（审查者原始输出：${reviewResult}）`;
         return { output: {}, reasonCode: 'REJECTED', success: false, feedback };
     }
 
-    if (r.suspiciousRe.test(reviewResult)) {
+    if (host.suspiciousRe.test(reviewResult)) {
         await stateManager.update((s: any) => { s.status = 'NEED_HUMAN'; });
-        r.log.error('审查 verdict 为 PASS，但包含可疑字样，转人工闸门。');
+        host.log.error('审查 verdict 为 PASS，但包含可疑字样，转人工闸门。');
         return {
             output: {},
             reasonCode: 'SUSPICIOUS_SIGNAL',
@@ -202,7 +204,7 @@ export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
             + '放行必须显式设置 config.allowTruncatedReview: true（降低安全保证）；'
             + '或缩小工作区 / 提高 reviewInputMaxChars、reviewFileMaxChars 后重试。';
         await stateManager.update((s: any) => { s.status = 'NEED_HUMAN'; s.lastError = message; });
-        r.log.error(message);
+        host.log.error(message);
         return { output: {}, reasonCode: 'REVIEW_INCOMPLETE', success: false, message };
     }
 
@@ -214,9 +216,10 @@ export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
     } catch (e: any) {
         const message = `最终一致性校验失败（审查期间工作区不可完整枚举），需人工介入：${e.message}`;
         await stateManager.update((s: any) => { s.status = 'NEED_HUMAN'; s.lastError = message; });
-        r.log.error(message);
+        host.log.error(message);
         return { output: {}, reasonCode: 'REVALIDATION_FAILED', success: false, message };
     }
+    let finalFiles = p.finalFiles;
     const boundaryProblems: string[] = [];
     const sameKeySet = (keys: string[], expected: Map<string, string>): boolean =>
         keys.length === expected.size && keys.every((key) => expected.has(key));
@@ -227,26 +230,26 @@ export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
             + '审查输入可能因字符上限被截断，不能视为完整审查）'
             + (missing.length > 0 ? `；未覆盖：${missing.slice(0, 10).join(', ')}${missing.length > 10 ? ' …' : ''}` : ''));
     }
-    if (r.finalFiles === null || !sameKeySet(r.finalFiles, postDigest)) {
+    if (finalFiles === null || !sameKeySet(finalFiles, postDigest as Map<string, string>)) {
         boundaryProblems.push('finalFiles 与 postDigest 不一致');
     }
-    const reviewWindowDiff = diffDigest(postDigest, recheckDigest);
+    const reviewWindowDiff = diffDigest(postDigest as Map<string, string>, recheckDigest);
     if (reviewWindowDiff.length > 0) {
-        boundaryProblems.push(`审查期间工作区文件发生变动：\n${r.formatDigestDiff(reviewWindowDiff)}`);
+        boundaryProblems.push(`审查期间工作区文件发生变动：\n${host.formatDigestDiff(reviewWindowDiff)}`);
     }
-    const reviewWindowProtected = diffDigest(postProtected, recheckProtected);
+    const reviewWindowProtected = diffDigest(postProtected as Map<string, string>, recheckProtected);
     if (reviewWindowProtected.length > 0) {
-        boundaryProblems.push(`审查期间受保护目录顶层条目发生变动：\n${r.formatDigestDiff(reviewWindowProtected)}`);
+        boundaryProblems.push(`审查期间受保护目录顶层条目发生变动：\n${host.formatDigestDiff(reviewWindowProtected)}`);
     }
     if (boundaryProblems.length > 0) {
         const message = `最终一致性断言失败（${boundaryProblems.length} 项），拒绝 success:true，需人工介入。\n`
             + boundaryProblems.join('\n');
         await stateManager.update((s: any) => { s.status = 'NEED_HUMAN'; s.lastError = message; });
-        r.log.error(message);
+        host.log.error(message);
         return { output: {}, reasonCode: 'REVALIDATION_FAILED', success: false, message };
     }
 
-    if (escapedIncomplete && r.finalFiles !== null) {
+    if (escapedIncomplete && finalFiles !== null) {
         const annotate = new Map<string, string>();
         for (const label of truncatedFiles) {
             const file = label.split('（')[0];
@@ -258,18 +261,27 @@ export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
         for (const file of lockDigestFiles) {
             if (!annotate.has(file)) annotate.set(file, '仅摘要送审，未语义审查');
         }
-        // TODO(P3): 强制走不可变重建
-        r.finalFiles = r.finalFiles.map((file) => (annotate.has(file) ? `${file}（${annotate.get(file)}）` : file));
-        r.log.error('[安全降级] allowTruncatedReview=true：本次审查不完整（截断/仅摘要），仍按配置放行 success:true；'
+        finalFiles = finalFiles.map((file) => (annotate.has(file) ? `${file}（${annotate.get(file)}）` : file));
+        host.log.error('[安全降级] allowTruncatedReview=true：本次审查不完整（截断/仅摘要），仍按配置放行 success:true；'
             + '该结果不构成完整审查保证，合入前必须人工确认未送审内容。');
     }
 
-    // TODO(P3): 强制走不可变重建
-    r.review = {
-        escapedIncomplete,
-        reviewExcluded: Array.from(reviewExcluded),
-        finalFiles: r.finalFiles ?? [],
+    return {
+        output: {
+            finalFiles,
+            review: {
+                iteratedKeys,
+                reviewExcluded: Array.from(reviewExcluded),
+                truncatedFiles,
+                unreviewedFiles,
+                lockDigestFiles,
+                actualCodes,
+                reviewTruncated,
+                reviewPartial,
+                escapedIncomplete,
+            },
+        },
+        reasonCode: 'OK',
+        success: false,
     };
-    // TODO(P3): 主干断言收紧后，非 HUMAN_GATE 禁止返回 true
-    return { output: {}, reasonCode: 'OK', success: true };
 }

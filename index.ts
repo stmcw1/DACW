@@ -13,7 +13,8 @@ import * as fsSync from 'fs';
 import * as crypto from 'crypto';
 import { Runner } from './runner';
 import { StateManager } from './state_manager';
-import type { StateChecksumFn } from './state_manager';
+import type { StateChecksumFn, WorkflowState } from './state_manager';
+import type { PipelineState, ReasonCode, State, StepContext, StepHost, StepOutput, StepResult } from './types';
 import { DEFAULT_SANDBOX_CONFIG, buildSandboxConsentRequest, describePolicy, detectDocker, normalizeSandboxConfig, resolveExecutionPolicy } from './sandbox';
 import type { ExecutionPolicy, SandboxConfig, SandboxConsentRequest, SandboxConsentResult } from './sandbox';
 import { scanWriterOutputForSecrets } from './secrets';
@@ -434,6 +435,239 @@ function chatTimeoutFor(baseFiles: Map<string, string>, options: EngineOptions):
     return chatTimeoutForChars(totalChars, options);
 }
 
+// ===== P3：迁移表 + 瘦主干 =====
+
+export class IllegalTransitionError extends Error {
+    constructor(message: string) { super(message); this.name = 'IllegalTransitionError'; }
+}
+export class IllegalStepResultError extends Error {
+    constructor(message: string) { super(message); this.name = 'IllegalStepResultError'; }
+}
+export class IllegalStepOutputError extends Error {
+    constructor(message: string) { super(message); this.name = 'IllegalStepOutputError'; }
+}
+
+/** 校验 output 键 ∈ OutputKey；禁止 success / resultMessage；返回浅拷贝新 PipelineState。 */
+export function mergeAndRebuild(base: PipelineState, output: StepOutput): PipelineState {
+    const next: PipelineState = { ...base };
+    for (const key of Object.keys(output)) {
+        if (key === 'success' || key === 'resultMessage') {
+            throw new IllegalStepOutputError(`StepOutput 禁止写 ${key}`);
+        }
+        if (!(key in base)) throw new IllegalStepOutputError(`StepOutput 未知键：${key}`);
+        (next as any)[key] = (output as any)[key];
+    }
+    return next;
+}
+
+/** 只持久化 writtenFiles；其余运行时字段一律不落盘。 */
+export function convertToWorkflowState(pipeline: PipelineState, options: EngineOptions): Partial<WorkflowState> {
+    return {
+        writtenFiles: buildManifest(pipeline.baseFiles as Map<string, string>, options.manifestMaxEntries).replace(/\n/g, ', '),
+    };
+}
+
+const OK_NEXT: Partial<Record<State, State>> = {
+    INIT: 'SANDBOX_CHECK',
+    SANDBOX_CHECK: 'CAPTURE_ROLLBACK',
+    CAPTURE_ROLLBACK: 'GENERATE',
+    GENERATE: 'MERGE',
+    MERGE: 'PRE_TEST_SNAPSHOT',
+    PRE_TEST_SNAPSHOT: 'TEST',
+    TEST: 'RECONCILE',
+    RECONCILE: 'REVIEW',
+    REVIEW: 'HUMAN_GATE',
+    HUMAN_GATE: 'NEED_HUMAN',
+};
+
+const ERROR_NEXT: Partial<Record<State, Partial<Record<ReasonCode, State>>>> = {
+    SANDBOX_CHECK: { SANDBOX_BLOCKED: 'NEED_HUMAN' },
+    CAPTURE_ROLLBACK: { ROLLBACK_CAPTURE_FAILED: 'NEED_HUMAN' },
+    GENERATE: { WRITER_FAILED: 'GENERATE', PARSE_FAILED: 'GENERATE', SECRET_HIT: 'GENERATE' },
+    PRE_TEST_SNAPSHOT: { SNAPSHOT_FAILED: 'NEED_HUMAN' },
+    TEST: { TEST_FAILED: 'GENERATE' },
+    RECONCILE: { RECONCILE_FAILED: 'NEED_HUMAN' },
+    REVIEW: {
+        REVIEWER_FAILED: 'GENERATE',
+        REJECTED: 'GENERATE',
+        REVIEW_INCOMPLETE: 'NEED_HUMAN',
+        ZERO_REVIEW: 'NEED_HUMAN',
+        REVIEW_READ_FAILED: 'NEED_HUMAN',
+        SUSPICIOUS_SIGNAL: 'NEED_HUMAN',
+        REVALIDATION_FAILED: 'NEED_HUMAN',
+    },
+    HUMAN_GATE: { REVALIDATION_FAILED: 'NEED_HUMAN' },
+};
+
+const BACK_EDGES: Partial<Record<State, ReasonCode[]>> = {
+    GENERATE: ['WRITER_FAILED', 'PARSE_FAILED', 'SECRET_HIT'],
+    TEST: ['TEST_FAILED'],
+    REVIEW: ['REVIEWER_FAILED', 'REJECTED'],
+};
+
+export function nextStateFor(from: State, reasonCode: ReasonCode): State | undefined {
+    if (reasonCode === 'FATAL' || reasonCode === 'ABORTED') return 'NEED_HUMAN';
+    if (reasonCode === 'OK') return OK_NEXT[from];
+    return ERROR_NEXT[from]?.[reasonCode];
+}
+
+type StepFn = (ctx: StepContext) => Promise<StepResult>;
+const STEP_REGISTRY: Partial<Record<State, StepFn>> = {
+    INIT: async () => ({ output: {}, reasonCode: 'OK', success: false }),
+    SANDBOX_CHECK: sandboxCheckStep.run,
+    CAPTURE_ROLLBACK: captureRollbackStep.run,
+    GENERATE: async (ctx) => {
+        const gen = await generateStep.run(ctx);
+        if (gen.reasonCode !== 'OK') return gen;
+        const afterGenerate = mergeAndRebuild(ctx.pipelineState as PipelineState, gen.output);
+        const scan = await secretScanStep.run({ ...ctx, pipelineState: afterGenerate });
+        return { ...scan, output: { ...gen.output, ...scan.output } };
+    },
+    MERGE: mergeStep.run,
+    PRE_TEST_SNAPSHOT: preTestSnapshotStep.run,
+    TEST: testStep.run,
+    RECONCILE: reconcileStep.run,
+    REVIEW: reviewStep.run,
+    HUMAN_GATE: humanGateStep.run,
+};
+
+interface RunContext {
+    host: StepHost;
+    stateManager: StateManager;
+    state: WorkflowState;
+    pipeline: PipelineState;
+    options: EngineOptions;
+    workspaceDir: string;
+    taskId: string;
+    startTime: number;
+    conversation: ConversationOps;
+    rewriteCount: number;
+}
+
+function makeStepContext(run: RunContext): StepContext {
+    return {
+        currentState: run.state.currentState,
+        taskId: run.taskId,
+        workspaceDir: run.workspaceDir,
+        stateManager: run.stateManager,
+        sandboxPlan: run.pipeline.sandboxPlan,
+        round: run.state.round,
+        feedback: run.state.feedback,
+        pipelineState: run.pipeline,
+        host: run.host,
+    };
+}
+
+export function assertStepResult(from: State, result: StepResult): void {
+    const expected = from === 'HUMAN_GATE' && result.reasonCode === 'OK';
+    if (result.success !== expected) {
+        throw new IllegalStepResultError(`StepResult.success 与 ${from}+${result.reasonCode} 不一致`);
+    }
+    if (!result.output || typeof result.output !== 'object' || Array.isArray(result.output)) {
+        throw new IllegalStepResultError('StepResult.output 必须是对象');
+    }
+}
+
+async function persistStep(run: RunContext, from: State, result: StepResult, next: State): Promise<void> {
+    const partial = {
+        ...convertToWorkflowState(run.pipeline, run.options),
+        round: run.state.round,
+        feedback: run.state.feedback,
+        stepDiagnostics: run.state.stepDiagnostics,
+    };
+    await run.stateManager.saveRunning(partial as any);
+    await run.stateManager.saveTransition(from, result.reasonCode, next, result.output as Record<string, unknown>);
+}
+
+function regulateNext(run: RunContext, from: State, result: StepResult, next: State): State {
+    if (next === 'GENERATE' && BACK_EDGES[from]?.includes(result.reasonCode)) {
+        if (run.rewriteCount >= run.options.maxRounds - 1) {
+            run.pipeline.resultMessage = `达到最大轮次 (${run.options.maxRounds})，需人工介入`;
+            return 'NEED_HUMAN';
+        }
+        run.rewriteCount += 1;
+        return 'GENERATE';
+    }
+    if (next === 'NEED_HUMAN') {
+        run.pipeline.success = result.success;
+        if (from === 'HUMAN_GATE' && result.reasonCode === 'OK') {
+            run.pipeline.resultMessage = (result as any).message ?? null;
+        } else {
+            run.pipeline.resultMessage = (result as any).message
+                ?? (result.reasonCode === 'ABORTED' ? '工作流被调用方取消，未完成任何自动合入' : null);
+        }
+    }
+    return next;
+}
+
+/** 主干循环：只负责「取 Step → 断言 → 合并 → 迁移 → 持久化」。 */
+export async function runStateMachine(run: RunContext): Promise<void> {
+    while (run.state.currentState !== 'NEED_HUMAN') {
+        if (run.state.corruptionFlags?.length) {
+            const message = `状态文件损坏（flags: ${run.state.corruptionFlags.join(', ')}），需人工介入`;
+            run.pipeline.success = false;
+            run.pipeline.resultMessage = message;
+            run.state.currentState = 'NEED_HUMAN';
+            run.state.status = 'NEED_HUMAN';
+            run.state.phase = 'terminal';
+            run.state.lastError = message;
+            try {
+                await run.stateManager.update((s: any) => {
+                    s.status = 'NEED_HUMAN';
+                    s.currentState = 'NEED_HUMAN';
+                    s.phase = 'terminal';
+                    s.lastError = message;
+                });
+            } catch { }
+            break;
+        }
+        const from = run.state.currentState;
+        const step = STEP_REGISTRY[from];
+        if (!step) throw new IllegalTransitionError(`终止态或未知状态：${from}`);
+        const result = await step(makeStepContext(run));
+        assertStepResult(from, result);
+        run.pipeline = mergeAndRebuild(run.pipeline, result.output);
+        if (result.diagnostics !== undefined) run.state.stepDiagnostics = result.diagnostics as any;
+        if (result.feedback !== undefined) run.state.feedback = result.feedback;
+        const resolved = nextStateFor(from, result.reasonCode);
+        if (resolved === undefined) throw new IllegalTransitionError(`${from} + ${result.reasonCode} 无迁移`);
+        const next = regulateNext(run, from, result, resolved);
+        if (next === 'GENERATE') run.state.round = run.rewriteCount + 1;
+        await persistStep(run, from, result, next);
+        run.state.currentState = next;
+    }
+}
+
+function makeHost(context: DSHContext, options: EngineOptions, taskPrompt: string, stateDir: string, run: RunContext): StepHost {
+    return {
+        context, options, taskPrompt, stateDir,
+        conversation: run.conversation,
+        log: {
+            progress: (phase: string) => logProgress(context, run.state.round, options.maxRounds, run.startTime, phase),
+            system: (msg: string) => logSystem(context, msg),
+            success: (msg: string) => logSuccess(context, msg),
+            error: (msg: string) => logError(context, msg),
+        },
+        safeChat: (agentId, prompt, contextStr, timeoutMs, maxAttempts) =>
+            safeChat(context, agentId, prompt, contextStr, timeoutMs, maxAttempts),
+        buildWriterPrompt: (tp, base, fb, max) => buildWriterPrompt(tp, base as Map<string, string>, fb, max),
+        chatTimeoutFor: (base) => chatTimeoutFor(base as Map<string, string>, options),
+        chatTimeoutForChars: (chars) => chatTimeoutForChars(chars, options),
+        parseWriterDelta,
+        mergeDelta: (base, delta, dir) => mergeDelta(base as Map<string, string>, delta, dir),
+        parseReviewVerdict,
+        isSensitiveReviewFile,
+        sniffTestCommand,
+        formatDigestDiff,
+        buildManifest: (base, max) => buildManifest(base as Map<string, string>, max),
+        foundationReviewFiles: FOUNDATION_REVIEW_FILES,
+        lockReviewDigestFiles: LOCK_REVIEW_DIGEST_FILES,
+        lockReviewDigestSet: LOCK_REVIEW_DIGEST_SET,
+        suspiciousRe: SUSPICIOUS_RE,
+        reviewerPrompt: REVIEWER_PROMPT,
+    };
+}
+
 async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir: string, taskPrompt: string, options: EngineOptions) {
     const startTime = Date.now();
     logSystem(context, '启动 DACW (防御性智能体编程工作流, 输出协议 v2)...');
@@ -441,158 +675,82 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
     const STATE_DIR = options.stateDir ?? path.join(os.tmpdir(), 'dacw-state');
     const stateManager = new StateManager(STATE_DIR, rawTaskId, workspaceDir, options.stateChecksumFn ?? undefined);
     const conversation: ConversationOps = NOOP_CONVERSATION;
-    let feedback: string | null = null;
-
-    // TODO(P3): 替换为 mergeAndRebuild 不可变视图
-    const runtime: any = {
-        context,
-        options,
-        taskPrompt,
-        stateDir: STATE_DIR,
-        stateManager,
-        conversation,
-        startTime,
-        round: 1,
+    const state = await stateManager.init(taskPrompt);
+    const pipeline: PipelineState = {
         baseFiles: new Map<string, string>(),
         finalFiles: null,
-        sandboxPlan: null,
-        runner: null,
-        sandboxDisabledByConsent: false,
-        rollbackPointCaptured: false,
-        abortError: () => {
-            const err = new Error('工作流已被取消（调用方中断）');
-            (err as any).isAbort = true;
-            return err;
-        },
-        log: {
-            progress: (phase: string) => logProgress(context, runtime.round, options.maxRounds, startTime, phase),
-            system: (msg: string) => logSystem(context, msg),
-            success: (msg: string) => logSuccess(context, msg),
-            error: (msg: string) => logError(context, msg),
-        },
-        safeChat: (agentId: string, prompt: string, contextStr: string, timeoutMs: number, maxAttempts: number) =>
-            safeChat(context, agentId, prompt, contextStr, timeoutMs, maxAttempts),
-        buildWriterPrompt: (tp: string, base: Map<string, string>, fb: string | null, max: number) =>
-            buildWriterPrompt(tp, base, fb, max),
-        chatTimeoutFor: (base: Map<string, string>) => chatTimeoutFor(base, options),
-        chatTimeoutForChars: (chars: number) => chatTimeoutForChars(chars, options),
-        parseWriterDelta,
-        mergeDelta,
-        parseReviewVerdict,
-        isSensitiveReviewFile,
-        sniffTestCommand,
-        formatDigestDiff,
-        buildManifest,
-        foundationReviewFiles: FOUNDATION_REVIEW_FILES,
-        lockReviewDigestSet: LOCK_REVIEW_DIGEST_SET,
-        suspiciousRe: SUSPICIOUS_RE,
-        reviewerPrompt: REVIEWER_PROMPT,
-    };
-    const pipelineState: any = {
-        baseFiles: runtime.baseFiles,
-        finalFiles: null,
-        sandboxPlan: null,
-        runner: null,
+        sandboxPlan: { kind: 'host' },
+        runner: { run: async () => { throw new Error('runner 未初始化'); } },
         rollbackPointCaptured: false,
         sandboxDisabledByConsent: false,
         resultMessage: null,
         success: false,
-        runtime,
+        writerDelta: null,
+        preDigest: null,
+        preProtected: null,
+        postDigest: null,
+        postProtected: null,
+        review: null,
     };
-    const ctx: any = {
-        currentState: 'INIT',
-        taskId: rawTaskId,
-        workspaceDir,
-        stateManager,
-        sandboxPlan: null,
-        round: 0,
-        feedback: null,
-        pipelineState,
-    };
-    const files = () => runtime.finalFiles ?? Array.from(runtime.baseFiles.keys());
-    const finish = (success: boolean, message: string, round: number) =>
-        ({ success, message, status: 'NEED_HUMAN' as const, round, files: files(), rollbackPointCaptured: runtime.rollbackPointCaptured });
-
+    const run = {
+        stateManager, state, pipeline, options, workspaceDir,
+        taskId: rawTaskId, startTime, conversation, rewriteCount: 0,
+    } as RunContext;
+    run.host = makeHost(context, options, taskPrompt, STATE_DIR, run);
+    const files = () => run.pipeline.finalFiles ?? Array.from(run.pipeline.baseFiles.keys());
     try {
-        await stateManager.init(taskPrompt);
-
-        let res = await sandboxCheckStep.run(ctx);
-        if (!res.success) return finish(false, res.message ?? '沙盒策略不可用', 0);
-        res = await captureRollbackStep.run(ctx);
-        if (!res.success) return finish(false, res.message ?? '回滚点捕获失败', 0);
-
-        for (let round = 1; round <= options.maxRounds; round++) {
-            await stateManager.update((s) => { s.round = round; });
-            // TODO(P3): 强制走不可变重建
-            runtime.round = round;
-            runtime.finalFiles = null;
-            conversation.checkpoint();
-            ctx.round = round;
-            ctx.feedback = feedback;
-
-            res = await generateStep.run(ctx);
-            if (res.reasonCode === 'ABORTED') throw runtime.abortError();
-            if (!res.success) {
-                feedback = res.feedback ?? feedback;
-                ctx.feedback = feedback;
-                continue;
-            }
-
-            res = await secretScanStep.run(ctx);
-            if (!res.success) {
-                feedback = res.feedback ?? feedback;
-                ctx.feedback = feedback;
-                continue;
-            }
-
-            await mergeStep.run(ctx);
-
-            res = await preTestSnapshotStep.run(ctx);
-            if (!res.success) return finish(false, res.message ?? '测试前快照失败', round);
-
-            res = await testStep.run(ctx);
-            if (!res.success) {
-                feedback = res.feedback ?? feedback;
-                ctx.feedback = feedback;
-                continue;
-            }
-
-            res = await reconcileStep.run(ctx);
-            if (!res.success) return finish(false, res.message ?? '测试后对账失败', round);
-
-            ctx.feedback = feedback;
-            res = await reviewStep.run(ctx);
-            if (res.reasonCode === 'ABORTED') throw runtime.abortError();
-            if (!res.success) {
-                if (res.reasonCode === 'REVIEWER_FAILED' || res.reasonCode === 'REJECTED') {
-                    feedback = res.feedback ?? feedback;
-                    ctx.feedback = feedback;
-                    continue;
-                }
-                return finish(false, res.message ?? '审查未通过', round);
-            }
-
-            res = await humanGateStep.run(ctx);
-            if (!res.success) return finish(false, res.message ?? '人工闸门失败', round);
-            return finish(true, res.message ?? '需人工确认合入', round);
-        }
-
-        await stateManager.update((s) => { s.status = 'NEED_HUMAN'; });
-        logError(context, `达到最大轮次 (${options.maxRounds})，需人工介入。`);
-        return finish(false, `达到最大轮次 (${options.maxRounds})，需人工介入`, options.maxRounds);
+        await runStateMachine(run);
+        return {
+            success: run.pipeline.success,
+            message: run.pipeline.resultMessage ?? 'pipeline 实现缺陷',
+            status: 'NEED_HUMAN' as const,
+            round: state.round,
+            files: files(),
+            rollbackPointCaptured: run.pipeline.rollbackPointCaptured,
+        };
     } catch (fatal: any) {
         if (isAbortError(fatal)) {
             logError(context, '工作流被调用方取消。');
-            try { await stateManager.update((s) => { s.status = 'NEED_HUMAN'; s.lastError = '工作流被调用方取消'; }); } catch { }
-            return finish(false, '工作流被调用方取消，未完成任何自动合入', 0);
+            const message = '工作流被调用方取消，未完成任何自动合入';
+            run.pipeline.success = false;
+            run.pipeline.resultMessage = message;
+            run.state.currentState = 'NEED_HUMAN';
+            run.state.status = 'NEED_HUMAN';
+            run.state.phase = 'terminal';
+            run.state.lastError = message;
+            try {
+                await stateManager.update((s: any) => {
+                    s.status = 'NEED_HUMAN';
+                    s.currentState = 'NEED_HUMAN';
+                    s.phase = 'terminal';
+                    s.lastError = message;
+                });
+            } catch { }
+            return {
+                success: false, message, status: 'NEED_HUMAN' as const,
+                round: 0, files: files(), rollbackPointCaptured: run.pipeline.rollbackPointCaptured,
+            };
         }
         logError(context, `[致命异常] ${fatal?.stack || fatal?.message || fatal}`);
+        const lastError = `[致命异常] ${fatal?.message ?? String(fatal)}`.trim();
+        const message = `工作流异常终止：${fatal?.message || '未知错误'}`;
+        run.pipeline.success = false;
+        run.pipeline.resultMessage = message;
+        run.state.currentState = 'NEED_HUMAN';
+        run.state.status = 'NEED_HUMAN';
+        run.state.phase = 'terminal';
+        run.state.lastError = lastError;
         try {
-            await stateManager.update((s) => {
+            await stateManager.update((s: any) => {
                 s.status = 'NEED_HUMAN';
-                s.lastError = `[致命异常] ${fatal?.message ?? String(fatal)}`.trim();
+                s.currentState = 'NEED_HUMAN';
+                s.phase = 'terminal';
+                s.lastError = lastError;
             });
         } catch { }
-        return finish(false, `工作流异常终止：${fatal?.message || '未知错误'}`, 0);
+        return {
+            success: false, message, status: 'NEED_HUMAN' as const,
+            round: 0, files: files(), rollbackPointCaptured: run.pipeline.rollbackPointCaptured,
+        };
     }
 }
