@@ -6,8 +6,10 @@
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
-import { apply as createEngine, isValidWorkspaceMarker, resolveEngineOptions, rollbackTask } from './index';
-import type { RollbackExecutionInfo } from './index';
+import { apply as createEngine, resolveEngineOptions } from './index';
+import { rollbackTask } from './rollback';
+import type { RollbackExecutionInfo } from './rollback';
+import { isValidWorkspaceMarker, WORKSPACE_MARKER_MANAGED_BY } from './marker';
 import { DEFAULT_SANDBOX_CONFIG, normalizeSandboxConfig, parseSandboxConsentAnswer } from './sandbox';
 import type { SandboxConfig, SandboxConsentRequest, SandboxConsentResult } from './sandbox';
 
@@ -15,7 +17,6 @@ const PLUGIN_VERSION = '1.1.2';
 const WRITER_PRESET_ID = 'dacw-writer';
 const REVIEWER_PRESET_ID = 'dacw-reviewer';
 const WORKSPACE_MARKER = '.dacw-workspace';
-const WORKSPACE_MARKER_MANAGED_BY = '@stmcw1/dacw';
 const WORKSPACE_MARKER_CONTENT =
     `{"managedBy":"${WORKSPACE_MARKER_MANAGED_BY}","version":"${PLUGIN_VERSION}",` +
     `"note":"DACW resets non-foundation files in this directory every round. Remove this marker to revoke that."}\n`;
@@ -698,7 +699,7 @@ export async function runSubagentChat(options: {
 
 const PROTECTED_WORKSPACE_ENTRIES = new Set([WORKSPACE_MARKER, 'node_modules', '.git']);
 
-// 标记校验唯一事实源在 index.ts；此处 re-export 保持既有导入路径不变（避免循环依赖）。
+// 标记校验唯一事实源在 marker.ts；此处 re-export 保持既有导入路径不变。
 export { isValidWorkspaceMarker };
 
 /** child 是否等于 parent 或位于其内部（路径均已解析；Windows 大小写不敏感由 path.relative 处理）。 */

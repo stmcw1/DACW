@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = path.dirname(fileURLToPath(import.meta.url));
 const outDir = path.join(root, 'dist');
 
-const SOURCES = ['index.ts', 'runner.ts', 'sandbox.ts', 'secrets.ts', 'state_manager.ts', 'plugin.ts'];
+const SOURCES = ['index.ts', 'runner.ts', 'sandbox.ts', 'secrets.ts', 'state_manager.ts', 'marker.ts', 'workspace_fs.ts', 'rollback.ts', 'plugin.ts'];
 
 const RELATIVE_IMPORT = /((?:from|import)\s*\(?\s*['"])(\.{1,2}\/[^'"]+?)(['"]\s*\)?)/g;
 
