@@ -41,6 +41,8 @@ export interface PipelineState {
     sandboxDisabledByConsent: boolean;
     resultMessage: string | null;
     success: boolean;
+    /** @transient 运行态袋：仅经 ctx.pipelineState 传递，不落盘；feedback 仍只走 StepContext/StepResult。 */
+    runtime?: Record<string, any>;
 }
 
 /**

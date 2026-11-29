@@ -9,7 +9,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = path.dirname(fileURLToPath(import.meta.url));
 const outDir = path.join(root, 'dist');
 
-const SOURCES = ['index.ts', 'runner.ts', 'sandbox.ts', 'secrets.ts', 'state_manager.ts', 'marker.ts', 'workspace_fs.ts', 'rollback.ts', 'plugin.ts'];
+const SOURCES = [
+  'index.ts', 'runner.ts', 'sandbox.ts', 'secrets.ts', 'state_manager.ts', 'marker.ts', 'workspace_fs.ts', 'rollback.ts', 'plugin.ts',
+  'steps/shared.ts', 'steps/sandbox_check.ts', 'steps/capture_rollback.ts', 'steps/generate.ts', 'steps/secret_scan.ts',
+  'steps/merge.ts', 'steps/pre_test_snapshot.ts', 'steps/test.ts', 'steps/reconcile.ts', 'steps/review.ts', 'steps/human_gate.ts',
+];
 
 const RELATIVE_IMPORT = /((?:from|import)\s*\(?\s*['"])(\.{1,2}\/[^'"]+?)(['"]\s*\)?)/g;
 
@@ -28,7 +32,9 @@ for (const file of SOURCES) {
   const source = readFileSync(path.join(root, file), 'utf8');
   const stripped = stripTypeScriptTypes(source, { mode: 'transform' });
   const output = rewriteRelativeImports(stripped);
-  writeFileSync(path.join(outDir, file.replace(/\.ts$/, '.js')), output, 'utf8');
+  const outPath = path.join(outDir, file.replace(/\.ts$/, '.js'));
+  mkdirSync(path.dirname(outPath), { recursive: true });
+  writeFileSync(outPath, output, 'utf8');
 }
 
 // 生成后立即 import 一次：构建期暴露坏模块，而不是等到宿主激活时。
