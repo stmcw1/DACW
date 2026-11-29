@@ -15,7 +15,7 @@
 
 Let AI write the code, let machines verify it, and let humans make the final call.
 
-[简体中文](README.md) | English | [Safety](SAFETY_EN.md)
+[简体中文](README.md) | English | [Safety](SAFETY_EN.md) | [Changelog](CHANGELOG_EN.md)
 
 </div>
 
@@ -41,7 +41,7 @@ Writer → Orchestrator (validate / merge / write) → Runner (project tests) �
 - **Secret controls, three layers**: sensitive files are not sent to model review, writer-output credentials are scanned (a hit rejects that round), runner output is redacted (`[REDACTED:<category>]`).
 - **Configurable models**: writer/reviewer configured independently — inherit the parent session, explicit `provider/model`, or local models.
 - **Rollback (human-triggered)**: a rollback point is captured before the task starts; `dacw_rollback` requires `confirm: true` plus human confirmation (headless hosts need `DACW_ROLLBACK_TOKEN`).
-- **2.0.0 state machine**: 10 Steps + a transition table; `success` is true only for `HUMAN_GATE + OK`; `corruptionFlags`/crash recovery go straight to `NEED_HUMAN`; cross-process `O_EXCL` lock with a 10-minute TTL; side-channel events never affect the trunk; changes: [CHANGELOG.md](CHANGELOG.md).
+- **2.0.0 state machine**: 10 Steps + a transition table; `success` is true only for `HUMAN_GATE + OK`; `corruptionFlags`/crash recovery go straight to `NEED_HUMAN`; cross-process `O_EXCL` lock with a 10-minute TTL; side-channel events never affect the trunk; changes: [CHANGELOG_EN.md](CHANGELOG_EN.md).
 
 > **Trust boundary**: DACW executes model-generated code. Tests run before review, so review is a detective control; child tool isolation is not a code-execution security boundary. See [SAFETY_EN.md](SAFETY_EN.md).
 
@@ -151,7 +151,7 @@ node build.mjs        # dist/ is generated with Node built-in type stripping; no
 node selftest.mjs     # run build + selftest before submitting changes
 ```
 
-Project layout: `plugin.ts` (Host half), `index.ts` (orchestrator), `core/` (state/lock/runner), `workspace/` (filesystem/rollback/marker), `infra/` (sandbox/secrets), `steps/` (10 Steps + shared). Diagram: [docs/dacw-workflow.html](docs/dacw-workflow.html); config defaults live in `DEFAULT_PLUGIN_CONFIG` (`plugin.ts`) and `DEFAULT_SANDBOX_CONFIG` (`infra/sandbox.ts`); `cordis.patch.yml` can override each field; architecture: [DACW改进架构.md](DACW改进架构.md); experimental project; interfaces and behavior may change.
+Project layout: `plugin.ts` (Host half), `index.ts` (orchestrator), `core/` (state/lock/runner), `workspace/` (filesystem/rollback/marker), `infra/` (sandbox/secrets), `steps/` (10 Steps + shared). Diagram: [docs/dacw-workflow.html](docs/dacw-workflow.html); config defaults live in `DEFAULT_PLUGIN_CONFIG` (`plugin.ts`) and `DEFAULT_SANDBOX_CONFIG` (`infra/sandbox.ts`); `cordis.patch.yml` can override each field; changes and architecture highlights: [CHANGELOG_EN.md](CHANGELOG_EN.md); experimental project; interfaces and behavior may change.
 
 ## Status
 

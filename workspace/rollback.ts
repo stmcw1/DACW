@@ -71,7 +71,6 @@ export async function captureRollbackPoint(
     return { mode: 'workspace', ref: backupKey, capturedAt, foundationAtStart };
 }
 
-/** 回滚执行结果。 */
 export interface RollbackResult {
     success: boolean;
     mode: RollbackMode | null;
