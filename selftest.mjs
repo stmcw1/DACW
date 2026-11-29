@@ -1,8 +1,5 @@
-// DACW 纯函数回归自测。
-//
+// DACW 纯函数回归自测：加载构建产物 dist/，对导出的纯函数跑回归向量（不执行工作流、不写文件系统、不调用模型）。
 // 运行：node build.mjs && node selftest.mjs
-// 原理：直接加载构建产物 dist/（插件运行时真正加载的代码），对导出的纯函数跑回归向量。
-//      不执行工作流、不写文件系统、不调用任何模型。
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -15,9 +12,21 @@ const execFileAsync = promisify(execFile);
 
 const engine = await import('./dist/index.js');
 const plugin = await import('./dist/plugin.js');
-const sandbox = await import('./dist/sandbox.js');
-const runnerModule = await import('./dist/runner.js');
-const secretsModule = await import('./dist/secrets.js');
+const sandbox = await import('./dist/infra/sandbox.js');
+const runnerModule = await import('./dist/core/runner.js');
+const secretsModule = await import('./dist/infra/secrets.js');
+const generateStep = await import('./dist/steps/generate.js');
+const secretScanStep = await import('./dist/steps/secret_scan.js');
+const humanGateStep = await import('./dist/steps/human_gate.js');
+const mergeStep = await import('./dist/steps/merge.js');
+const sandboxCheckStep = await import('./dist/steps/sandbox_check.js');
+const captureRollbackStep = await import('./dist/steps/capture_rollback.js');
+const preTestSnapshotStep = await import('./dist/steps/pre_test_snapshot.js');
+const testStep = await import('./dist/steps/test.js');
+const reconcileStep = await import('./dist/steps/reconcile.js');
+const reviewStep = await import('./dist/steps/review.js');
+const lockModule = await import('./dist/core/lock.js');
+const { TaskLock, LOCK_TTL_MS } = lockModule;
 
 const { redactSecretsInText } = secretsModule;
 
@@ -25,18 +34,20 @@ const {
     parseWriterDelta, parseReviewVerdict, mergeDelta, resolveEngineOptions, DEFAULT_ENGINE_OPTIONS,
     enumerateWorkspace, diffDigest, fingerprintProtectedDirs, isSensitiveReviewFile, scanWriterOutputForSecrets,
     captureRollbackPoint, rollbackTask,
+    mergeAndRebuild, convertToWorkflowState, nextStateFor, assertStepResult, runStateMachine, emitTransition,
+    IllegalStepOutputError, IllegalStepResultError, IllegalTransitionError,
 } = engine;
 const {
     normalizePluginConfig, extractTextBlocks, buildActivationSpec, isValidWorkspaceMarker, prepareWorkspace,
     parseModelSpec, matchModelInCatalogue, formatModelLabel, formatInheritLabel, DEFAULT_PLUGIN_CONFIG,
     restrictChildTools, runSubagentChat, apply: applyPlugin,
 } = plugin;
-const { StateManager } = await import('./dist/state_manager.js');
+const { StateManager } = await import('./dist/core/state_manager.js');
 const {
     normalizeSandboxConfig, buildDockerRunArgv, defaultImageForCommand, describePolicy, DEFAULT_SANDBOX_CONFIG,
     buildSandboxConsentRequest, parseSandboxConsentAnswer,
 } = sandbox;
-const { Runner } = runnerModule;
+const { Runner, sniffTestCommand } = runnerModule;
 
 let pass = 0;
 let fail = 0;
@@ -65,7 +76,6 @@ function throws(fn, hint = '') {
 
 const WS = 'E:\\virtual-ws';   // 仅做词法校验，不触 fs
 
-// ================= parseWriterDelta：输出协议 v2 =================
 t('v2 增量 + 空文件合法', () => eq(
     parseWriterDelta('{"changed":[{"file":"a.py","code":""}],"deleted":["old.js"]}'),
     { changed: [{ file: 'a.py', code: '' }], deleted: ['old.js'], legacyFull: false }));
@@ -88,7 +98,6 @@ t('changed 项 file 为空必须抛错', () => throws(() => parseWriterDelta('{"
 t('deleted 项非字符串必须抛错', () => throws(() => parseWriterDelta('{"changed":[],"deleted":[42]}')));
 t('超出注入上限必须抛错（含空 code）', () => throws(() => parseWriterDelta('{"changed":[{"file":"a.py","code":"12345"}],"deleted":[]}', 10)));
 
-// ================= mergeDelta：真实合并语义 =================
 t('增量：未提及的基线文件逐字节保留', () => {
     const base = new Map([['a.py', 'v1'], ['b.py', 'v1']]);
     const delta = parseWriterDelta('{"changed":[{"file":"a.py","code":"v2"}],"deleted":[]}');
@@ -128,7 +137,6 @@ t('合并后文件集为空必须抛错', () => throws(() => {
     mergeDelta(new Map([['a.py', 'v1']]), parseWriterDelta('{"changed":[],"deleted":["a.py"]}'), WS);
 }));
 
-// ================= 测试后对账：差异摘要（安全不变量 6） =================
 t('diffDigest：+ / - / ~ 三类差异，路径稳定排序且带原因', () => {
     const base = new Map([['a.js', 'h1'], ['b.js', 'h2'], ['gone.js', 'h3']]);
     const post = new Map([['a.js', 'h1'], ['b.js', 'CHANGED'], ['new.js', 'h4']]);
@@ -172,7 +180,6 @@ t('秘密扫描：五类凭据模式命中并返回人话类别（不含原文�
         ],
         deleted: [], legacyFull: false,
     }), { file: 'b.js', category: 'AWS Access Key' });
-    // 无命中返回 null
     eq(scanWriterOutputForSecrets(changed('const ok = 1;')), null);
 });
 t('运行机输出脱敏：五类凭据替换为 [REDACTED:<类别>] 且保留结构、可多命中', () => {
@@ -204,7 +211,6 @@ t('秘密扫描配置：默认开启，仅显式 false 关闭（引擎 + 插件�
     assert.ok(off.warnings.some((w) => w.includes('secretScanEnabled')), JSON.stringify(off.warnings));
 });
 
-// ================= parseReviewVerdict：裁决回归 =================
 t('verdict PASS', () => eq(parseReviewVerdict('{"verdict":"PASS"}'), { verdict: 'PASS', reasons: [] }));
 t('verdict REJECTED', () => eq(
     parseReviewVerdict('{"verdict":"REJECTED","reasons":["x"]}'),
@@ -214,7 +220,6 @@ t('小写 pass → null', () => eq(parseReviewVerdict('{"verdict":"pass"}'), nul
 t('双对象 → null', () => eq(parseReviewVerdict('{"verdict":"PASS"} {"verdict":"REJECTED"}'), null));
 t('空串 → null', () => eq(parseReviewVerdict(''), null));
 
-// ================= resolveEngineOptions：配置注入 =================
 t('引擎配置：缺省用默认值', () => eq(resolveEngineOptions(null), DEFAULT_ENGINE_OPTIONS));
 t('引擎配置：非法数值回退默认', () => {
     const resolved = resolveEngineOptions({ maxRounds: -1, chatMaxAttempts: 'x', stateDir: '' });
@@ -228,7 +233,6 @@ t('引擎配置：合法覆盖生效', () => {
     assert.equal(resolved.chatMaxAttempts, DEFAULT_ENGINE_OPTIONS.chatMaxAttempts);
 });
 
-// ================= normalizePluginConfig：Host 配置 =================
 t('插件配置：缺省用默认值', () => eq(normalizePluginConfig(undefined).config, DEFAULT_PLUGIN_CONFIG));
 t('插件配置：非法字段回退并告警', () => {
     const { config, warnings } = normalizePluginConfig({
@@ -265,7 +269,6 @@ t('插件配置：工具隔离默认开启，仅显式 false 关闭', () => {
     assert.equal(normalizePluginConfig({ enforceChildToolIsolation: 0 }).config.enforceChildToolIsolation, true);
 });
 
-// ================= 沙箱策略：测试执行位置（安全边界核心） =================
 t('沙箱配置：缺省用默认值（host，执行隔离默认关闭）', () => {
     eq(normalizeSandboxConfig(null, [], 'x'), DEFAULT_SANDBOX_CONFIG);
     assert.equal(DEFAULT_SANDBOX_CONFIG.mode, 'host');
@@ -359,7 +362,6 @@ t('插件配置：sandbox 默认 host（不告警）；显式 host 才告警并�
     assert.equal(normalizePluginConfig({ sandbox: { mode: 'auto' } }).sandboxExplicit, false);
 });
 
-// ================= isValidWorkspaceMarker：工作区标记必须校验内容 =================
 t('合法标记（当前 managedBy 或 0.1 时代旧值）通过', () => {
     assert.equal(isValidWorkspaceMarker(JSON.stringify({ managedBy: '@stmcw1/dacw', version: '1.0.0' })), true);
     // 旧包名 @local/dacw 写入的标记继续接受，避免升级后既有工作区失效
@@ -374,7 +376,6 @@ t('标记内容非法必须拒绝', () => {
     assert.equal(isValidWorkspaceMarker(JSON.stringify({ note: 'no owner' })), false);
 });
 
-// ================= extractTextBlocks：子代理结果取文本 =================
 t('文本块拼接并裁剪', () => {
     assert.equal(extractTextBlocks([
         { type: 'text', text: '  hello ' },
@@ -387,7 +388,6 @@ t('非数组/空输出 → 空串', () => {
     assert.equal(extractTextBlocks([]), '');
 });
 
-// ================= 模型配置解析：读取/使用 DSH 已配置模型 =================
 t('模型解析：null/inherit → 继承父会话路由', () => {
     eq(parseModelSpec(null), { mode: 'inherit' });
     eq(parseModelSpec('inherit'), { mode: 'inherit' });
@@ -468,7 +468,6 @@ t('引擎配置：roleModels 合法传入，非法忽略', () => {
     assert.equal(resolveEngineOptions(null).roleModels, null);
 });
 
-// ================= buildActivationSpec：子代理会话契约 =================
 const parent = { id: 'parent-1' };
 const signal = { aborted: false };
 
@@ -511,7 +510,6 @@ t('spec：模型 reasoningEffort 透传到 agentOptions', () => {
     eq(spec.agentOptions, { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' });
 });
 
-// ================= prepareWorkspace：工作区安全闸门（临时目录，不触碰用户数据） =================
 async function ta(name, fn) {
     try { await fn(); pass += 1; console.log(`PASS ${name}`); }
     catch (error) { fail += 1; console.log(`FAIL ${name}\n  ${error && error.message ? error.message : error}`); }
@@ -598,7 +596,6 @@ try {
         eq(Array.from(missing.keys()), []);
     });
 
-    // ---- 隔离 fail-closed（E 组）：无法确认隔离即终止，绝不记为成功 ----
     const makeIsolation = () => ({ enabled: true, restricted: new Set(), disposers: new Map(), applied: 0, failures: 0, lastError: '' });
     const quietLogger = () => ({ info() { }, warn() { }, error() { } });
 
@@ -782,7 +779,6 @@ try {
         assert.equal(backupExists, false, 'git 模式不应创建备份目录');
     });
 
-    // ---- 测试后对账（不变量 6）：假 npm 模拟「测试期改写工作区」 ----
     const makeFakeNpm = async (name, scriptBody) => {
         const binDir = path.join(tmpRoot, name, 'bin');
         await fs.mkdir(path.join(binDir, 'node_modules', 'npm', 'bin'), { recursive: true });
@@ -872,7 +868,6 @@ try {
         assert.match(reviewerInput, /--- 文件: package\.json ---/);
     });
 
-    // ---- F 组：递归忽略绕过（F1）、根级受保护目录指纹（F2）、最终三边界一致性（F3） ----
     await ta('F1：测试在 nested/node_modules 投放 payload.js → 检测为 + 新增、转人工、不进入审查', async () => {
         const script = `const fs = require('node:fs');
 fs.mkdirSync('nested/node_modules', { recursive: true });
@@ -933,7 +928,6 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
         assert.match(result.message, /late-append\.js/);
     });
 
-    // ---- G 组：截断 / 摘要送审 fail-closed（G1–G3） ----
     await ta('G1：单文件截断（reviewFileMaxChars 超限）→ 审查者 PASS 也 success:false', async () => {
         const { result, reviewerCalled } = await runReconWorkflow('g1-trunc', 'process.exit(0);', null, null, { reviewFileMaxChars: 10 });
         assert.equal(reviewerCalled, true);
@@ -970,7 +964,6 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
         assert.ok(logs.some((line) => line.includes('[安全降级]')), JSON.stringify(logs));
     });
 
-    // ---- 沙盒确认：Docker 不可用时不崩溃、不静默降级，而是询问人类是否关闭沙盒 ----
     const failingDetect = async () => ({ ok: false, reason: '测试用：Docker 未安装' });
     await ta('沙盒确认：用户选择关闭沙盒 → 宿主继续执行，message/日志标注安全降级', async () => {
         const seen = { request: null };
@@ -1110,9 +1103,7 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
         assert.match(rejected.message, /工作区无合法 DACW 标记/);
     });
 
-    // ---- v10 §0.1（1.1.1）：回滚地基文件残留修复（四场景，各一条独立断言） ----
-    // 临时目录显式放在仓库同级 tmp/ 下（本机 = E:\DSH_workspace\tmp），每次运行唯一子目录；
-    // 不建 test-fixtures/。历史运行目录不主动清理（测试内不做删除）。
+    // 临时目录放在仓库同级 tmp/ 下，每次运行唯一子目录；测试内不做清理（不建 test-fixtures/）。
     const rollbackTmpBase = path.resolve(import.meta.dirname, '..', 'tmp');
     await fs.mkdir(rollbackTmpBase, { recursive: true });
     const rollbackTmpRoot = await fs.mkdtemp(path.join(rollbackTmpBase, 'dacw-1.1.1-'));
@@ -1193,7 +1184,7 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
         assert.equal(await pathExists(path.join(wsDir, 'package.json')), true,
             'git 模式只返回回滚指令，不清理地基文件');
     });
-    await ta('1.1.1 场景4：1.1.0 旧 state（无 foundationAtStart 键）→ 回滚跳过地基清理', async () => {
+    await ta('1.x state 在 2.0.0 下被拒绝：rollbackTask 不迁移、不触碰工作区', async () => {
         const base = path.join(rollbackTmpRoot, 'case4-old-state');
         const wsDir = path.join(base, 'workspace');
         const stateDir = path.join(base, 'state');
@@ -1202,13 +1193,11 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
         await fs.mkdir(wsDir, { recursive: true });
         await fs.mkdir(backupDir, { recursive: true });
         await writeWorkspaceMarker(wsDir);
-        const originalPackage = JSON.stringify({ name: 'original-1.1.0', version: '1.0.0' });
-        // 任务开始前的备份（模拟 1.1.0 的 captureRollbackPoint 产物）
-        await fs.writeFile(path.join(backupDir, 'package.json'), originalPackage, 'utf8');
-        // 任务结束后的工作区：写手改过的 package.json（地基文件仍在）
-        await fs.writeFile(path.join(wsDir, 'package.json'), JSON.stringify({ name: 'task-modified' }), 'utf8');
+        const backedUpPackage = JSON.stringify({ name: 'original-1.1.0', version: '1.0.0' });
+        const taskModifiedPackage = JSON.stringify({ name: 'task-modified' });
+        await fs.writeFile(path.join(backupDir, 'package.json'), backedUpPackage, 'utf8');
+        await fs.writeFile(path.join(wsDir, 'package.json'), taskModifiedPackage, 'utf8');
         const taskId = 'selftest-110-old-state';
-        // 1.1.0 WorkflowState 字段集合；rollbackPoint 不含 foundationAtStart（手工构造 JSON，不建 fixture）
         const oldStateBody = {
             taskId,
             taskPrompt: '1.1.0 old state',
@@ -1223,24 +1212,20 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
             rollback: null,
             lastError: null,
         };
-        const checksum = StateManager.computeChecksum(oldStateBody);
         const safeTaskId = taskId.replace(/[^a-zA-Z0-9_\-]/g, '_');
         const idHash = crypto.createHash('sha256')
             .update(taskId + '\n' + String(path.resolve(wsDir)))
             .digest('hex').slice(0, 8);
         await fs.mkdir(stateDir, { recursive: true });
         const stateFile = path.join(stateDir, `state_${safeTaskId}_${idHash}.json`);
-        await fs.writeFile(stateFile, JSON.stringify({ version: 1, ...oldStateBody, checksum }, null, 2), 'utf8');
+        await fs.writeFile(stateFile, JSON.stringify({ version: 1, ...oldStateBody, checksum: 'legacy-checksum' }, null, 2), 'utf8');
         const res = await rollbackTask(stateDir, taskId, wsDir, 'selftest 1.1.0 old state');
-        assert.equal(res.success, true, res.message);
-        eq(res.mode, 'workspace-restore');
-        // 断言 ①：旧 state 读出后 rollbackPoint.foundationAtStart 仍为 undefined
-        const persisted = JSON.parse(await fs.readFile(stateFile, 'utf8'));
-        assert.equal(persisted.rollbackPoint.foundationAtStart, undefined);
-        // 断言 ②：回滚后工作区已有 package.json 仍在（跳过地基清理；内容由备份恢复）
-        assert.equal(await pathExists(path.join(wsDir, 'package.json')), true,
-            '1.1.0 旧 state 回滚不应清理已有地基文件');
-        eq(await fs.readFile(path.join(wsDir, 'package.json'), 'utf8'), originalPackage);
+        assert.equal(res.success, false);
+        assert.match(res.message, /1\.x 版本的 state 文件/);
+        assert.match(res.message, /DACW 2\.0\.0 不兼容 1\.x state/);
+        // 工作区与备份均未被触碰
+        eq(await fs.readFile(path.join(wsDir, 'package.json'), 'utf8'), taskModifiedPackage);
+        eq(await fs.readFile(path.join(backupDir, 'package.json'), 'utf8'), backedUpPackage);
     });
     await ta('状态校验注入点：默认 null → SHA-256 跨调用可回滚；自定义函数可透传', async () => {
         eq(DEFAULT_ENGINE_OPTIONS.stateChecksumFn, null);
@@ -1279,7 +1264,162 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
         eq(rejected.success, false);
         assert.match(rejected.message, /状态文件校验失败/);
     });
-    // ---- 工具层（plugin.apply）：dacw_rollback 注册 + 参数校验 + workspace 解析一致性 ----
+
+    const p1StateFilePath = (stateDir, taskId, wsDir) => {
+        const safeTaskId = taskId.replace(/[^a-zA-Z0-9_\-]/g, '_');
+        const idHash = crypto.createHash('sha256')
+            .update(taskId + '\n' + String(wsDir))
+            .digest('hex').slice(0, 8);
+        return path.join(stateDir, `state_${safeTaskId}_${idHash}.json`);
+    };
+    const p1ReadState = async (stateDir) => {
+        const name = (await fs.readdir(stateDir)).find((entry) => entry.startsWith('state_'));
+        return JSON.parse(await fs.readFile(path.join(stateDir, name), 'utf8'));
+    };
+    const p1Fixture = async (tag) => {
+        const base = path.join(rollbackTmpRoot, `p1-${tag}`);
+        const wsDir = path.join(base, 'workspace');
+        const stateDir = path.join(base, 'state');
+        await fs.mkdir(wsDir, { recursive: true });
+        await writeWorkspaceMarker(wsDir);
+        const taskId = `p1-${tag}`;
+        return { wsDir, stateDir, taskId, manager: new StateManager(stateDir, taskId, wsDir) };
+    };
+
+    await ta('P1-①：2.0.0 新 state 的 load 成功（version=2 / INIT / running / feedback=null）', async () => {
+        const f = await p1Fixture('load');
+        await f.manager.init('p1 load');
+        const loaded = await f.manager.load();
+        assert.ok(loaded);
+        eq(loaded.version, 2);
+        eq(loaded.currentState, 'INIT');
+        eq(loaded.phase, 'running');
+        eq(loaded.feedback, null);
+        assert.equal(loaded.corruptionFlags, undefined);
+    });
+    await ta('P1-②：rollbackTask 对新 state 成功（workspace 恢复 + 状态终止）', async () => {
+        const f = await p1Fixture('rollback');
+        await fs.writeFile(path.join(f.wsDir, 'seed.txt'), 'seed\n', 'utf8');
+        const point = await captureRollbackPoint(f.wsDir, f.stateDir, f.taskId);
+        await f.manager.init('p1 rollback');
+        await f.manager.update((s) => { s.rollbackPoint = point; });
+        await fs.writeFile(path.join(f.wsDir, 'writer-added.js'), '// new\n', 'utf8');
+        const res = await rollbackTask(f.stateDir, f.taskId, f.wsDir, 'p1 rollback');
+        assert.equal(res.success, true, res.message);
+        eq(res.mode, 'workspace-restore');
+        assert.equal(await pathExists(path.join(f.wsDir, 'writer-added.js')), false);
+        const persisted = await p1ReadState(f.stateDir);
+        eq(persisted.status, 'NEED_HUMAN');
+        eq(persisted.currentState, 'NEED_HUMAN');
+        eq(persisted.phase, 'terminal');
+    });
+    await ta('P1-③：1.x state（version: 1）→ load 抛错，文案明确不兼容', async () => {
+        const f = await p1Fixture('v1');
+        await fs.mkdir(f.stateDir, { recursive: true });
+        const file = p1StateFilePath(f.stateDir, f.taskId, f.wsDir);
+        await fs.writeFile(file, JSON.stringify({ version: 1, taskId: f.taskId, checksum: 'legacy' }, null, 2), 'utf8');
+        await assert.rejects(
+            () => new StateManager(f.stateDir, f.taskId, f.wsDir).load(),
+            (error) => {
+                assert.match(error.message, /检测到 1\.x 版本的 state 文件/);
+                assert.match(error.message, /DACW 2\.0\.0 不兼容 1\.x state/);
+                assert.match(error.message, /version=1/);
+                return true;
+            });
+    });
+    await ta('P1-④：checksumFn 仅构造时注入，写入/读取共用同一函数', async () => {
+        const f = await p1Fixture('checksum');
+        const fn = (body) => 'p1custom:' + body.length;
+        await new StateManager(f.stateDir, f.taskId, f.wsDir, fn).init('p1 checksum');
+        const persisted = await p1ReadState(f.stateDir);
+        assert.match(String(persisted.checksum), /^p1custom:\d+$/);
+        assert.ok(await new StateManager(f.stateDir, f.taskId, f.wsDir, fn).load());
+        await assert.rejects(
+            () => new StateManager(f.stateDir, f.taskId, f.wsDir).load(),
+            /checksum 不匹配/);
+    });
+    await ta('P1-⑤：两阶段写原子性（temp→rename，无 tmp 残留、内容可重读）', async () => {
+        const f = await p1Fixture('atomic');
+        await f.manager.init('p1 atomic');
+        await f.manager.saveRunning({ round: 2 });
+        const entries = await fs.readdir(f.stateDir);
+        assert.equal(entries.some((name) => name.endsWith('.tmp')), false, JSON.stringify(entries));
+        assert.equal(entries.filter((name) => name.startsWith('state_')).length, 1, JSON.stringify(entries));
+        const reparsed = await new StateManager(f.stateDir, f.taskId, f.wsDir).load();
+        assert.ok(reparsed);
+        eq(reparsed.round, 2);
+        await f.manager.saveTransition('INIT', 'OK', 'GENERATE', {});
+        const afterTransition = await new StateManager(f.stateDir, f.taskId, f.wsDir).load();
+        assert.ok(afterTransition);
+        eq(afterTransition.currentState, 'GENERATE');
+        eq(afterTransition.phase, 'running');
+    });
+    await ta('P1-⑥：currentState: "BOGUS" → load 成功并带 corruptionFlags', async () => {
+        const f = await p1Fixture('bogus-state');
+        await f.manager.init('p1');
+        await f.manager.update((s) => { s.currentState = 'BOGUS'; });
+        const loaded = await new StateManager(f.stateDir, f.taskId, f.wsDir).load();
+        assert.ok(loaded);
+        assert.ok(Array.isArray(loaded.corruptionFlags));
+        assert.ok(loaded.corruptionFlags.some((flag) => flag.includes('currentState')));
+    });
+    await ta('P1-⑦：phase: "weird" → load 成功并带 corruptionFlags', async () => {
+        const f = await p1Fixture('bad-phase');
+        await f.manager.init('p1');
+        await f.manager.update((s) => { s.phase = 'weird'; });
+        const loaded = await new StateManager(f.stateDir, f.taskId, f.wsDir).load();
+        assert.ok(loaded);
+        assert.ok(loaded.corruptionFlags.some((flag) => flag.includes('phase')));
+    });
+    await ta('P1-⑧：update() 后落盘 JSON 不含 corruptionFlags（@transient）', async () => {
+        const f = await p1Fixture('no-flags');
+        await f.manager.init('p1');
+        await f.manager.update((s) => { s.currentState = 'BOGUS'; });
+        const loaded = await f.manager.load();
+        assert.ok(loaded.corruptionFlags.length > 0);
+        await f.manager.update((s) => { s.round = 2; });
+        const raw = JSON.parse(await fs.readFile(p1StateFilePath(f.stateDir, f.taskId, f.wsDir), 'utf8'));
+        assert.equal(Object.prototype.hasOwnProperty.call(raw, 'corruptionFlags'), false);
+        eq(raw.round, 2);
+    });
+    await ta('P1-⑨：连续两次 load 对 BOGUS 幂等返回 flags', async () => {
+        const f = await p1Fixture('idempotent');
+        await f.manager.init('p1');
+        await f.manager.update((s) => { s.currentState = 'BOGUS'; });
+        const first = await f.manager.load();
+        const second = await f.manager.load();
+        assert.ok(first.corruptionFlags.length > 0);
+        eq(second.corruptionFlags, first.corruptionFlags);
+    });
+    await ta('P1-⑩：flags 非空 → 写 NEED_HUMAN/terminal → 再 load flags 为空', async () => {
+        const f = await p1Fixture('repair');
+        await f.manager.init('p1');
+        await f.manager.update((s) => { s.currentState = 'BOGUS'; });
+        const broken = await f.manager.load();
+        assert.ok(broken.corruptionFlags.length > 0);
+        await f.manager.update((s) => {
+            s.currentState = 'NEED_HUMAN';
+            s.phase = 'terminal';
+            s.status = 'NEED_HUMAN';
+        });
+        const repaired = await f.manager.load();
+        assert.ok(repaired);
+        assert.equal(repaired.corruptionFlags, undefined);
+    });
+    await ta('P1-⑪：rollbackPoint.foundationAtStart 非数组 → corruptionFlags', async () => {
+        const f = await p1Fixture('foundation');
+        await f.manager.init('p1');
+        await f.manager.update((s) => {
+            s.rollbackPoint = {
+                mode: 'workspace', ref: 'x', capturedAt: new Date().toISOString(),
+                foundationAtStart: 'not-an-array',
+            };
+        });
+        const loaded = await new StateManager(f.stateDir, f.taskId, f.wsDir).load();
+        assert.ok(loaded);
+        assert.ok(loaded.corruptionFlags.some((flag) => flag.includes('foundationAtStart')));
+    });
+
     const makeDefaultHostServices = () => ({
         agentPresets: { register: async () => () => {} },
         subagents: {
@@ -1760,10 +1900,10 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
         assert.match(String(persisted.writtenFiles), /main\.js \(\d+B, 2 行 sha8:[0-9a-f]{8}\)/);
         assert.match(String(persisted.writtenFiles), /\.env \(\d+B, 2 行 sha8:[0-9a-f]{8}\)/);
     });
-    await ta('零送审：全部文件被敏感排除 → success:false、转人工、message 明确', async () => {
-        // 删除 package.json 以构造"工作区只有敏感文件"的零送审场景（否则 package.json 会被正常送审）。
+    await ta('无 package.json 且无法推断 → 探测失败转人工，不回退 npm', async () => {
+        // 删除 package.json 后工作区只剩 .env：不得回退 npm run test，应明确 fail-closed。
         const prepare = async (wsDir) => { await fs.rm(path.join(wsDir, 'package.json'), { force: true }); };
-        const { result, reviewerCalled } = await runReconWorkflow(
+        const { result, reviewerCalled, logs } = await runReconWorkflow(
             'sensitive-zero',
             'process.exit(0);',
             prepare,
@@ -1771,14 +1911,10 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
             undefined,
             undefined,
             [{ file: '.env', code: 'SECRET=1\n' }]);
-        assert.equal(reviewerCalled, false, '零送审不应调用审查者');
+        assert.equal(reviewerCalled, false, '探测失败不应进入审查');
         assert.equal(result.success, false);
         assert.equal(result.status, 'NEED_HUMAN');
-        assert.match(result.message, /本次无任何文件送模型审查，全部需人工确认/);
-        const stateDir = path.join(tmpRoot, 'state-recon-sensitive-zero');
-        const stateName = (await fs.readdir(stateDir)).find((name) => name.startsWith('state_'));
-        const persisted = JSON.parse(await fs.readFile(path.join(stateDir, stateName), 'utf8'));
-        eq(persisted.reviewExcluded, ['.env']);
+        assert.ok(logs.some((line) => line.includes('无法自动探测测试命令')), JSON.stringify(logs));
     });
     await ta('截断 + 逃生门：截断点后的敏感文件不得被标成「未送审（审查输入上限）」', async () => {
         // 排序：a-large.js（触发总输入上限）< package.json < z-secret.pem（敏感，位于截断点之后）。
@@ -1948,5 +2084,825 @@ fs.writeFileSync('node_modules/injected.js', '// injected by test');
     await fs.rm(tmpRoot, { recursive: true, force: true });
 }
 
-console.log(`\n结果：${pass} 通过，${fail} 失败`);
-process.exit(fail > 0 ? 1 : 0);
+const P0_STATES = [
+    'INIT', 'SANDBOX_CHECK', 'CAPTURE_ROLLBACK', 'GENERATE', 'MERGE', 'PRE_TEST_SNAPSHOT',
+    'TEST', 'RECONCILE', 'REVIEW', 'HUMAN_GATE', 'NEED_HUMAN',
+];
+const P0_REASON_CODES = [
+    'OK', 'WRITER_FAILED', 'PARSE_FAILED', 'SECRET_HIT', 'TEST_FAILED', 'REJECTED',
+    'REVIEWER_FAILED', 'REVIEW_INCOMPLETE', 'ZERO_REVIEW', 'REVIEW_READ_FAILED',
+    'SUSPICIOUS_SIGNAL', 'RECONCILE_FAILED', 'REVALIDATION_FAILED', 'SNAPSHOT_FAILED',
+    'ROLLBACK_CAPTURE_FAILED', 'SANDBOX_BLOCKED', 'ABORTED', 'FATAL',
+];
+const P0_OUTPUT_KEYS = new Set([
+    'baseFiles', 'finalFiles', 'sandboxPlan', 'runner',
+    'rollbackPointCaptured', 'sandboxDisabledByConsent',
+]);
+
+function assertOutputKeys(output, state = null) {
+    for (const key of Object.keys(output)) {
+        if (key === 'resultMessage' && state === 'HUMAN_GATE') continue;
+        if (!P0_OUTPUT_KEYS.has(key)) throw new IllegalStepOutputError(key);
+    }
+    return output;
+}
+
+function validateStepResult(result, state) {
+    assert.ok(result && typeof result === 'object' && !Array.isArray(result), 'StepResult 必须是对象');
+    assert.ok(result.output && typeof result.output === 'object' && !Array.isArray(result.output),
+        'StepResult.output 必须是对象');
+    assert.equal(typeof result.reasonCode, 'string', 'reasonCode 必须是字符串');
+    assert.ok(P0_REASON_CODES.includes(result.reasonCode), `未知 reasonCode：${result.reasonCode}`);
+    assert.equal(typeof result.success, 'boolean', 'success 必须是 boolean');
+    assert.equal(result.success, state === 'HUMAN_GATE' && result.reasonCode === 'OK',
+        `success 与 (state=${state}, reasonCode=${result.reasonCode}) 不一致`);
+    assertOutputKeys(result.output, state);
+    return result;
+}
+
+t('P0：State 无 ABORTED，ReasonCode 含 ABORTED', () => {
+    assert.equal(P0_STATES.includes('ABORTED'), false);
+    assert.equal(P0_REASON_CODES.includes('ABORTED'), true);
+    assert.equal(P0_STATES.length, 11);
+    assert.equal(P0_REASON_CODES.length, 18);
+});
+
+t('P0：非法 StepResult 被断言拒绝', () => {
+    throws(() => validateStepResult({ output: {} }, 'HUMAN_GATE'), '缺 reasonCode/success');
+    throws(() => validateStepResult({ output: {}, reasonCode: 'NOT_A_CODE', success: true }, 'HUMAN_GATE'), '未知 reasonCode');
+    throws(() => validateStepResult({ output: null, reasonCode: 'OK', success: true }, 'HUMAN_GATE'), 'output 非对象');
+    throws(() => validateStepResult({ output: {}, reasonCode: 'OK', success: 'yes' }, 'HUMAN_GATE'), 'success 非 boolean');
+    throws(() => validateStepResult({ output: { success: true }, reasonCode: 'OK', success: true }, 'HUMAN_GATE'), 'output 含 success');
+});
+
+t('P0：success 仅 HUMAN_GATE + OK 为 true', () => {
+    validateStepResult({ output: {}, reasonCode: 'OK', success: true }, 'HUMAN_GATE');
+    throws(() => validateStepResult({ output: {}, reasonCode: 'OK', success: true }, 'TEST'));
+    throws(() => validateStepResult({ output: {}, reasonCode: 'FATAL', success: true }, 'HUMAN_GATE'));
+    throws(() => validateStepResult({ output: {}, reasonCode: 'OK', success: false }, 'HUMAN_GATE'));
+    validateStepResult({ output: {}, reasonCode: 'ABORTED', success: false }, 'NEED_HUMAN');
+});
+
+t('P0：StepOutput 非法键抛 IllegalStepOutputError', () => {
+    assertOutputKeys({
+        baseFiles: new Map(), finalFiles: null, sandboxPlan: {}, runner: {},
+        rollbackPointCaptured: false, sandboxDisabledByConsent: false,
+    });
+    assertOutputKeys({ resultMessage: 'done' }, 'HUMAN_GATE');
+    assert.throws(() => assertOutputKeys({ success: true }), IllegalStepOutputError);
+    assert.throws(() => assertOutputKeys({ resultMessage: 'x' }), IllegalStepOutputError);
+    assert.throws(() => assertOutputKeys({ feedback: 'x' }), IllegalStepOutputError);
+    assert.throws(() => assertOutputKeys({ diagnostics: {} }), IllegalStepOutputError);
+    assert.throws(() => assertOutputKeys({ nope: 1 }), IllegalStepOutputError);
+});
+
+t('P0：diagnostics / feedback 任意键不触发 IllegalStepOutputError', () => {
+    const result = {
+        output: { finalFiles: null, rollbackPointCaptured: true },
+        diagnostics: { any: 1, nested: { ok: true }, detail: 'detail' },
+        feedback: '需要修正',
+        reasonCode: 'TEST_FAILED',
+        success: false,
+    };
+    validateStepResult(result, 'TEST');
+    eq(Object.keys(result.output), ['finalFiles', 'rollbackPointCaptured']);
+    assertOutputKeys(result.output);
+});
+
+const P3_PIPELINE = () => ({
+    baseFiles: new Map(),
+    finalFiles: null,
+    sandboxPlan: { kind: 'host' },
+    runner: {},
+    rollbackPointCaptured: false,
+    sandboxDisabledByConsent: false,
+    resultMessage: null,
+    success: false,
+    writerDelta: null,
+    preDigest: null,
+    preProtected: null,
+    postDigest: null,
+    postProtected: null,
+    review: null,
+});
+
+await ta('P3：runStateMachine 主干 ≤50 行', async () => {
+    const src = await fs.readFile(path.join(import.meta.dirname, 'index.ts'), 'utf8');
+    const start = src.indexOf('export async function runStateMachine');
+    const open = src.indexOf('{', start);
+    let depth = 0;
+    let close = -1;
+    for (let i = open; i < src.length; i += 1) {
+        if (src[i] === '{') depth += 1;
+        else if (src[i] === '}') { depth -= 1; if (depth === 0) { close = i; break; } }
+    }
+    const body = src.slice(open + 1, close).split('\n')
+        .filter((line) => line.trim() && !line.trim().startsWith('//')).length;
+    assert.ok(body <= 50, `runStateMachine 主干 ${body} 行`);
+});
+
+await ta('P3：mergeAndRebuild 拒绝 success/resultMessage/未知键，返回新对象', async () => {
+    const base = P3_PIPELINE();
+    const next = mergeAndRebuild(base, { baseFiles: new Map([['main.js', 'x']]) });
+    assert.notEqual(next, base);
+    assert.equal(base.baseFiles.size, 0);
+    assert.equal(next.baseFiles.get('main.js'), 'x');
+    assert.throws(() => mergeAndRebuild(base, { success: true }), IllegalStepOutputError);
+    assert.throws(() => mergeAndRebuild(base, { resultMessage: 'x' }), IllegalStepOutputError);
+    assert.throws(() => mergeAndRebuild(base, { nope: 1 }), IllegalStepOutputError);
+    assert.throws(() => mergeAndRebuild(base, { feedback: 'x' }), IllegalStepOutputError);
+    assert.throws(() => mergeAndRebuild(base, { diagnostics: {} }), IllegalStepOutputError);
+    assert.equal('feedback' in base, false);
+    assert.equal('diagnostics' in base, false);
+});
+
+await ta('P3：convertToWorkflowState 只映射 baseFiles→writtenFiles', async () => {
+    const pipeline = P3_PIPELINE();
+    pipeline.baseFiles = new Map([['main.js', 'console.log(1);']]);
+    const partial = convertToWorkflowState(pipeline, DEFAULT_ENGINE_OPTIONS);
+    eq(Object.keys(partial), ['writtenFiles']);
+    assert.match(partial.writtenFiles, /main\.js/);
+    assert.equal('success' in partial, false);
+    assert.equal('finalFiles' in partial, false);
+});
+
+await ta('P3：迁移表（OK / 回边 / 终态 / 非法组合）', async () => {
+    eq(nextStateFor('INIT', 'OK'), 'SANDBOX_CHECK');
+    eq(nextStateFor('GENERATE', 'WRITER_FAILED'), 'GENERATE');
+    eq(nextStateFor('TEST', 'TEST_FAILED'), 'GENERATE');
+    eq(nextStateFor('REVIEW', 'REJECTED'), 'GENERATE');
+    eq(nextStateFor('REVIEW', 'REVALIDATION_FAILED'), 'NEED_HUMAN');
+    eq(nextStateFor('TEST', 'FATAL'), 'NEED_HUMAN');
+    assert.equal(nextStateFor('INIT', 'TEST_FAILED'), undefined);
+});
+
+await ta('P3：success 仅 HUMAN_GATE + OK 为 true', async () => {
+    assert.doesNotThrow(() => assertStepResult('HUMAN_GATE', { output: {}, reasonCode: 'OK', success: true }));
+    assert.throws(() => assertStepResult('SANDBOX_CHECK', { output: {}, reasonCode: 'OK', success: true }), IllegalStepResultError);
+    assert.throws(() => assertStepResult('HUMAN_GATE', { output: {}, reasonCode: 'OK', success: false }), IllegalStepResultError);
+});
+
+await ta('P3：rewriteCount 上限 → resultMessage=达到最大轮次', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p3-'));
+    const ws = path.join(base, 'ws');
+    const state = path.join(base, 'state');
+    await fs.mkdir(ws, { recursive: true });
+    try {
+        const execute = engine.apply({ chat: async () => { throw new Error('writer boom'); }, log: () => {} }, {
+            maxRounds: 1,
+            stateDir: state,
+        });
+        const result = await execute('p3-maxrounds', ws, 'task');
+        assert.equal(result.status, 'NEED_HUMAN');
+        assert.equal(result.success, false);
+        assert.match(result.message, /达到最大轮次 \(1\)，需人工介入/);
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P3：非法迁移拦截（未知状态抛 IllegalTransitionError）', async () => {
+    const run = {
+        state: { currentState: 'BOGUS', corruptionFlags: [], status: 'RUNNING', phase: 'running', lastError: null, round: 1, feedback: null },
+        pipeline: P3_PIPELINE(),
+        stateManager: { update: async () => {}, saveRunning: async () => {}, saveTransition: async () => {} },
+        options: DEFAULT_ENGINE_OPTIONS,
+        workspaceDir: path.join(os.tmpdir(), 'dacw-p3-illegal'),
+        taskId: 'p3-illegal',
+        startTime: 0,
+        conversation: { checkpoint() {}, discardSinceCheckpoint: async () => {} },
+        rewriteCount: 0,
+        host: {},
+    };
+    await assert.rejects(() => runStateMachine(run), IllegalTransitionError);
+});
+await ta('P3：corruptionFlags → NEED_HUMAN + resultMessage', async () => {
+    const run = {
+        state: { currentState: 'GENERATE', corruptionFlags: ['bad currentState'], status: 'RUNNING', phase: 'running', lastError: null, round: 1, feedback: null },
+        pipeline: P3_PIPELINE(),
+        stateManager: { update: async () => {}, saveRunning: async () => {}, saveTransition: async () => {} },
+        options: DEFAULT_ENGINE_OPTIONS,
+        workspaceDir: path.join(os.tmpdir(), 'dacw-p3-corrupt'),
+        taskId: 'p3-corrupt',
+        startTime: 0,
+        conversation: { checkpoint() {}, discardSinceCheckpoint: async () => {} },
+        rewriteCount: 0,
+        host: {},
+    };
+    await runStateMachine(run);
+    assert.equal(run.state.currentState, 'NEED_HUMAN');
+    assert.equal(run.state.phase, 'terminal');
+    assert.equal(run.pipeline.success, false);
+    assert.match(run.pipeline.resultMessage, /状态文件损坏.*需人工介入/);
+});
+await ta('P3：FATAL 异常 → resultMessage 写异常描述', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p3-fatal-'));
+    const ws = path.join(base, 'ws');
+    await fs.mkdir(ws, { recursive: true });
+    await fs.writeFile(path.join(ws, 'package.json'), JSON.stringify({ name: 'fixture', version: '1.0.0', scripts: { test: 'exit 0' } }), 'utf8');
+    const originalRun = Runner.prototype.run;
+    Runner.prototype.run = async () => { throw new Error('boom-runner'); };
+    try {
+        const execute = engine.apply({
+            chat: async () => JSON.stringify({ changed: [{ file: 'main.js', code: 'console.log(1);' }], deleted: [] }),
+            log: () => {},
+        }, { maxRounds: 1, stateDir: path.join(base, 'state') });
+        const result = await execute('p3-fatal', ws, 'task');
+        assert.equal(result.success, false);
+        assert.match(result.message, /工作流异常终止：boom-runner/);
+    } finally {
+        Runner.prototype.run = originalRun;
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+// ===== P4：测试补齐 =====
+
+const p4Log = { progress() { }, system() { }, success() { }, error() { } };
+const p4StateManager = () => ({ update: async () => { }, saveRunning: async () => { }, saveTransition: async () => { }, load: async () => null });
+const p4Host = (overrides = {}) => ({
+    options: { ...DEFAULT_ENGINE_OPTIONS, ...(overrides.options ?? {}) },
+    taskPrompt: 'p4',
+    stateDir: os.tmpdir(),
+    conversation: { checkpoint() { }, discardSinceCheckpoint: async () => { } },
+    log: p4Log,
+    safeChat: async () => ({ ok: true, text: '{}' }),
+    buildWriterPrompt: () => '',
+    chatTimeoutFor: () => 1,
+    chatTimeoutForChars: () => 1,
+    parseWriterDelta,
+    mergeDelta,
+    parseReviewVerdict,
+    isSensitiveReviewFile,
+    sniffTestCommand: () => ({ command: 'node', args: [] }),
+    formatDigestDiff: (diffs) => diffs.join('\n'),
+    buildManifest: () => '',
+    foundationReviewFiles: [],
+    lockReviewDigestFiles: [],
+    lockReviewDigestSet: new Set(),
+    suspiciousRe: /BYPASS/,
+    reviewerPrompt: 'review',
+    ...overrides,
+});
+const p4Ctx = (pipeline, host, extra = {}) => ({
+    currentState: 'GENERATE',
+    taskId: 'p4',
+    workspaceDir: os.tmpdir(),
+    stateManager: p4StateManager(),
+    sandboxPlan: pipeline.sandboxPlan,
+    round: 1,
+    feedback: null,
+    pipelineState: pipeline,
+    host,
+    ...extra,
+});
+
+await ta('P4：迁移表全量边（OK / 回边 / 终态 / 通配 / 表外）', async () => {
+    const okEdges = [
+        ['INIT', 'SANDBOX_CHECK'], ['SANDBOX_CHECK', 'CAPTURE_ROLLBACK'], ['CAPTURE_ROLLBACK', 'GENERATE'],
+        ['GENERATE', 'MERGE'], ['MERGE', 'PRE_TEST_SNAPSHOT'], ['PRE_TEST_SNAPSHOT', 'TEST'],
+        ['TEST', 'RECONCILE'], ['RECONCILE', 'REVIEW'], ['REVIEW', 'HUMAN_GATE'], ['HUMAN_GATE', 'NEED_HUMAN'],
+    ];
+    for (const [from, to] of okEdges) eq(nextStateFor(from, 'OK'), to, `${from}+OK`);
+    const errorEdges = [
+        ['SANDBOX_CHECK', 'SANDBOX_BLOCKED', 'NEED_HUMAN'],
+        ['CAPTURE_ROLLBACK', 'ROLLBACK_CAPTURE_FAILED', 'NEED_HUMAN'],
+        ['GENERATE', 'WRITER_FAILED', 'GENERATE'],
+        ['GENERATE', 'PARSE_FAILED', 'GENERATE'],
+        ['GENERATE', 'SECRET_HIT', 'GENERATE'],
+        ['PRE_TEST_SNAPSHOT', 'SNAPSHOT_FAILED', 'NEED_HUMAN'],
+        ['TEST', 'TEST_FAILED', 'GENERATE'],
+        ['RECONCILE', 'RECONCILE_FAILED', 'NEED_HUMAN'],
+        ['REVIEW', 'REVIEWER_FAILED', 'GENERATE'],
+        ['REVIEW', 'REJECTED', 'GENERATE'],
+        ['REVIEW', 'REVIEW_INCOMPLETE', 'NEED_HUMAN'],
+        ['REVIEW', 'ZERO_REVIEW', 'NEED_HUMAN'],
+        ['REVIEW', 'REVIEW_READ_FAILED', 'NEED_HUMAN'],
+        ['REVIEW', 'SUSPICIOUS_SIGNAL', 'NEED_HUMAN'],
+        ['REVIEW', 'REVALIDATION_FAILED', 'NEED_HUMAN'],
+        ['HUMAN_GATE', 'REVALIDATION_FAILED', 'NEED_HUMAN'],
+    ];
+    for (const [from, reason, to] of errorEdges) eq(nextStateFor(from, reason), to, `${from}+${reason}`);
+    for (const from of ['INIT', 'SANDBOX_CHECK', 'CAPTURE_ROLLBACK', 'GENERATE', 'MERGE', 'PRE_TEST_SNAPSHOT', 'TEST', 'RECONCILE', 'REVIEW', 'HUMAN_GATE', 'NEED_HUMAN']) {
+        eq(nextStateFor(from, 'FATAL'), 'NEED_HUMAN', `${from}+FATAL`);
+        eq(nextStateFor(from, 'ABORTED'), 'NEED_HUMAN', `${from}+ABORTED`);
+    }
+    assert.equal(nextStateFor('INIT', 'WRITER_FAILED'), undefined);
+    assert.equal(nextStateFor('NEED_HUMAN', 'OK'), undefined);
+});
+
+await ta('P4：终态 NEED_HUMAN 起步不再执行 Step', async () => {
+    let calls = 0;
+    const run = {
+        state: { currentState: 'NEED_HUMAN', corruptionFlags: [], status: 'NEED_HUMAN', phase: 'terminal', lastError: null, round: 1, feedback: null },
+        pipeline: P3_PIPELINE(),
+        stateManager: { update: async () => { calls += 1; }, saveRunning: async () => { calls += 1; }, saveTransition: async () => { calls += 1; } },
+        options: DEFAULT_ENGINE_OPTIONS,
+        workspaceDir: os.tmpdir(),
+        taskId: 'p4-terminal',
+        startTime: 0,
+        conversation: { checkpoint() { }, discardSinceCheckpoint: async () => { } },
+        rewriteCount: 0,
+        host: {},
+    };
+    await runStateMachine(run);
+    assert.equal(calls, 0);
+    assert.equal(run.state.currentState, 'NEED_HUMAN');
+});
+
+await ta('P4：回边上限 maxRounds=3（连续 REJECTED 2 次后转 NEED_HUMAN）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-backedge-'));
+    const ws = path.join(base, 'ws');
+    await fs.mkdir(ws, { recursive: true });
+    await fs.writeFile(path.join(ws, 'package.json'), JSON.stringify({ name: 'fixture', version: '1.0.0', scripts: { test: 'exit 0' } }), 'utf8');
+    const originalRun = Runner.prototype.run;
+    Runner.prototype.run = async () => ({ success: true, output: 'ok', timedOut: false });
+    try {
+        let writerCalls = 0;
+        let reviewerCalls = 0;
+        const execute = engine.apply({
+            chat: async (agentId) => {
+                if (agentId === 'writer-agent') {
+                    writerCalls += 1;
+                    return JSON.stringify({ changed: [{ file: 'main.js', code: 'console.log(1);' }], deleted: [] });
+                }
+                reviewerCalls += 1;
+                return JSON.stringify({ verdict: 'REJECTED', reasons: ['no'] });
+            },
+            log: () => { },
+        }, { maxRounds: 3, stateDir: path.join(base, 'state') });
+        const result = await execute('p4-backedge', ws, 'task');
+        assert.equal(result.success, false);
+        assert.equal(result.round, 3);
+        assert.equal(writerCalls, 3);
+        assert.equal(reviewerCalls, 3);
+        assert.match(result.message, /达到最大轮次 \(3\)/);
+    } finally {
+        Runner.prototype.run = originalRun;
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P4：saveRunning 持久化边界（7 个运行时字段不落盘）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-persist-'));
+    const ws = path.join(base, 'ws');
+    const stateDir = path.join(base, 'state');
+    await fs.mkdir(ws, { recursive: true });
+    try {
+        const manager = new StateManager(stateDir, 'p4-persist', ws);
+        await manager.init('p4');
+        const pipeline = P3_PIPELINE();
+        pipeline.baseFiles = new Map([['a.js', 'x']]);
+        await manager.saveRunning({ ...convertToWorkflowState(pipeline, DEFAULT_ENGINE_OPTIONS), round: 1 });
+        const name = (await fs.readdir(stateDir)).find((entry) => entry.startsWith('state_'));
+        const raw = JSON.parse(await fs.readFile(path.join(stateDir, name), 'utf8'));
+        for (const key of ['finalFiles', 'runner', 'sandboxPlan', 'rollbackPointCaptured', 'sandboxDisabledByConsent', 'resultMessage', 'success']) {
+            assert.equal(Object.prototype.hasOwnProperty.call(raw, key), false, `不应落盘 ${key}`);
+        }
+        assert.ok(String(raw.writtenFiles).includes('a.js'));
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P4：feedback / diagnostics 通道（state 保存、pipeline 无键）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-channel-'));
+    const ws = path.join(base, 'ws');
+    await fs.mkdir(ws, { recursive: true });
+    try {
+        const manager = new StateManager(path.join(base, 'state'), 'p4-channel', ws);
+        await manager.init('p4');
+        await manager.saveRunning({ feedback: '上一轮失败原因', stepDiagnostics: { detail: 'diagnostic detail' } });
+        const loaded = await manager.load();
+        assert.equal(loaded.feedback, '上一轮失败原因');
+        eq(loaded.stepDiagnostics, { detail: 'diagnostic detail' });
+        assert.equal('feedback' in P3_PIPELINE(), false);
+        assert.equal('diagnostics' in P3_PIPELINE(), false);
+        assert.doesNotThrow(() => assertStepResult('SANDBOX_CHECK', {
+            output: {}, reasonCode: 'OK', success: false, diagnostics: { detail: 'x' },
+        }));
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P4：generate Step 成功（output.writerDelta / success=false）', async () => {
+    const pipeline = P3_PIPELINE();
+    const host = p4Host({
+        options: { ...DEFAULT_ENGINE_OPTIONS, manifestMaxEntries: 20, writerOutputMaxChars: 1000, chatMaxAttempts: 1 },
+        safeChat: async () => ({ ok: true, text: JSON.stringify({ changed: [{ file: 'a.js', code: 'x' }], deleted: [] }) }),
+    });
+    const res = await generateStep.run(p4Ctx(pipeline, host));
+    eq(res.reasonCode, 'OK');
+    assert.equal(res.success, false);
+    eq(res.output.writerDelta.changed[0].file, 'a.js');
+});
+
+await ta('P4：generate Step 失败（WRITER_FAILED + feedback）', async () => {
+    const pipeline = P3_PIPELINE();
+    const host = p4Host({ safeChat: async () => ({ ok: false, reason: 'boom' }) });
+    const res = await generateStep.run(p4Ctx(pipeline, host));
+    eq(res.reasonCode, 'WRITER_FAILED');
+    assert.equal(res.success, false);
+    assert.match(res.feedback, /写手调用失败：boom/);
+});
+
+await ta('P4：secret_scan Step 命中（SECRET_HIT + feedback，不含原文）', async () => {
+    const pipeline = P3_PIPELINE();
+    pipeline.writerDelta = { changed: [{ file: 'a.js', code: 'AKIAABCDEFGHIJKLMNOP' }], deleted: [], legacyFull: false };
+    const host = p4Host({ options: { ...DEFAULT_ENGINE_OPTIONS, secretScanEnabled: true } });
+    const res = await secretScanStep.run(p4Ctx(pipeline, host));
+    eq(res.reasonCode, 'SECRET_HIT');
+    assert.equal(res.success, false);
+    assert.match(res.feedback, /秘密扫描/);
+    assert.ok(!res.feedback.includes('AKIAABCDEFGHIJKLMNOP'));
+});
+
+await ta('P4：human_gate Step（唯一 success=true）', async () => {
+    const pipeline = P3_PIPELINE();
+    pipeline.baseFiles = new Map([['a.js', 'x']]);
+    pipeline.finalFiles = ['a.js'];
+    pipeline.review = { escapedIncomplete: false, reviewExcluded: [], finalFiles: ['a.js'] };
+    const host = p4Host({ options: { ...DEFAULT_ENGINE_OPTIONS, sandboxExplicit: false } });
+    const res = await humanGateStep.run(p4Ctx(pipeline, host, { currentState: 'HUMAN_GATE' }));
+    eq(res.reasonCode, 'OK');
+    assert.equal(res.success, true);
+    assert.match(res.message, /需人工确认合入/);
+});
+
+await ta('P4：merge Step 未预期异常直接上抛（FATAL 边界）', async () => {
+    const pipeline = P3_PIPELINE();
+    const host = p4Host({ mergeDelta: () => { throw new Error('merge boom'); } });
+    await assert.rejects(() => mergeStep.run(p4Ctx(pipeline, host)), /工作区落盘崩溃，一致性已破坏：merge boom/);
+});
+
+await ta('P4：sandbox_check Step 阻断（SANDBOX_BLOCKED）', async () => {
+    const pipeline = P3_PIPELINE();
+    const host = p4Host({
+        options: {
+            ...DEFAULT_ENGINE_OPTIONS,
+            sandbox: { mode: 'docker' },
+            sandboxDetect: async () => ({ ok: false, reason: 'no docker' }),
+        },
+    });
+    const res = await sandboxCheckStep.run(p4Ctx(pipeline, host, { currentState: 'SANDBOX_CHECK' }));
+    eq(res.reasonCode, 'SANDBOX_BLOCKED');
+    assert.equal(res.success, false);
+    assert.match(res.message, /要求容器执行/);
+});
+
+await ta('P4：mergeAndRebuild 浅拷贝（旧引用反向修改不影响新 view）', async () => {
+    const base = P3_PIPELINE();
+    const next = mergeAndRebuild(base, { finalFiles: ['a.js'] });
+    assert.notEqual(next, base);
+    eq(next.finalFiles, ['a.js']);
+    base.finalFiles = ['b.js'];
+    eq(next.finalFiles, ['a.js']);
+    assert.equal(next.baseFiles, base.baseFiles);
+});
+
+await ta('P4：崩溃恢复（phase=running 重启 → NEED_HUMAN，不执行 Step）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-crash-'));
+    const ws = path.join(base, 'ws');
+    const stateDir = path.join(base, 'state');
+    await fs.mkdir(ws, { recursive: true });
+    try {
+        const manager = new StateManager(stateDir, 'p4-crash', ws);
+        await manager.init('p4 crash');
+        let chatCalls = 0;
+        const execute = engine.apply({
+            chat: async () => { chatCalls += 1; return '{}'; },
+            log: () => { },
+        }, { stateDir, maxRounds: 3 });
+        const result = await execute('p4-crash', ws, 'task');
+        assert.equal(chatCalls, 0, '崩溃恢复不应执行任何 Step');
+        assert.equal(result.success, false);
+        assert.match(result.message, /状态文件损坏.*crash_during_running/);
+        const loaded = await manager.load();
+        assert.equal(loaded.currentState, 'NEED_HUMAN');
+        assert.equal(loaded.phase, 'terminal');
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+// ===== P5：旁路事件 + 跨进程锁 =====
+
+const p5Exists = async (target) => { try { await fs.access(target); return true; } catch { return false; } };
+const p5Run = async (tag, { verdict = 'PASS', writerFails = false, listeners = undefined } = {}) => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), `dacw-p5-${tag}-`));
+    const ws = path.join(base, 'ws');
+    const stateDir = path.join(base, 'state');
+    await fs.mkdir(ws, { recursive: true });
+    await fs.writeFile(path.join(ws, 'package.json'), JSON.stringify({ name: 'fixture', version: '1.0.0', scripts: { test: 'exit 0' } }), 'utf8');
+    const originalRun = Runner.prototype.run;
+    Runner.prototype.run = async () => ({ success: true, output: 'ok', timedOut: false });
+    try {
+        const execute = engine.apply({
+            chat: async (agentId) => {
+                if (writerFails) throw new Error('writer boom');
+                if (agentId === 'writer-agent') {
+                    return JSON.stringify({ changed: [{ file: 'main.js', code: 'console.log(1);' }], deleted: [] });
+                }
+                return JSON.stringify({ verdict, reasons: verdict === 'PASS' ? [] : ['no'] });
+            },
+            log: () => { },
+        }, { maxRounds: 1, stateDir, transitionListeners: listeners });
+        const result = await execute(tag, ws, 'task');
+        return { base, ws, stateDir, taskId: tag, result };
+    } finally {
+        Runner.prototype.run = originalRun;
+    }
+};
+
+await ta('P5：旁路事件 listener 抛错不中断主干', async () => {
+    const seen = [];
+    let afterThrow = 0;
+    const ctx = await p5Run('events', {
+        listeners: [
+            (event) => { seen.push(event); throw new Error('listener boom'); },
+            () => { afterThrow += 1; },
+        ],
+    });
+    try {
+        assert.equal(ctx.result.success, true, ctx.result.message);
+        assert.ok(seen.length > 0);
+        assert.equal(afterThrow, seen.length, '抛错 listener 之后的订阅者仍应收到事件');
+        for (const event of seen) {
+            assert.ok(event.from && event.event && event.to, JSON.stringify(event));
+        }
+        let direct = 0;
+        emitTransition({ from: 'INIT', event: 'OK', to: 'SANDBOX_CHECK' }, [
+            () => { direct += 1; throw new Error('direct boom'); },
+            () => { direct += 1; },
+        ]);
+        assert.equal(direct, 2);
+    } finally {
+        await fs.rm(ctx.base, { recursive: true, force: true });
+    }
+});
+
+await ta('P5：并发锁冲突 fail-closed；释放后可重新获取', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p5-lock-'));
+    const stateDir = path.join(base, 'state');
+    try {
+        const first = new TaskLock(stateDir, 'p5-lock');
+        first.acquire();
+        const second = new TaskLock(stateDir, 'p5-lock');
+        assert.throws(() => second.acquire(), /并发冲突/);
+        first.release();
+        assert.equal(await p5Exists(first.path), false);
+        second.acquire();
+        second.release();
+        assert.equal(await p5Exists(second.path), false);
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P5：成功流程结束后锁文件已释放', async () => {
+    const ctx = await p5Run('release-success');
+    try {
+        assert.equal(ctx.result.success, true, ctx.result.message);
+        const lock = new TaskLock(ctx.stateDir, ctx.taskId);
+        assert.equal(await p5Exists(lock.path), false);
+    } finally {
+        await fs.rm(ctx.base, { recursive: true, force: true });
+    }
+});
+
+await ta('P5：异常流程结束后锁文件已释放', async () => {
+    const ctx = await p5Run('release-failure', { writerFails: true });
+    try {
+        assert.equal(ctx.result.success, false);
+        const lock = new TaskLock(ctx.stateDir, ctx.taskId);
+        assert.equal(await p5Exists(lock.path), false);
+    } finally {
+        await fs.rm(ctx.base, { recursive: true, force: true });
+    }
+});
+
+await ta('P5：过期锁可被覆盖（宿主异常退出兜底）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p5-stale-'));
+    const stateDir = path.join(base, 'state');
+    try {
+        const lock = new TaskLock(stateDir, 'p5-stale');
+        await fs.mkdir(path.dirname(lock.path), { recursive: true });
+        await fs.writeFile(lock.path, 'stale', 'utf8');
+        const old = new Date(Date.now() - LOCK_TTL_MS - 1_000);
+        await fs.utimes(lock.path, old, old);
+        lock.acquire();
+        assert.equal(await p5Exists(lock.path), true);
+        lock.release();
+        assert.equal(await p5Exists(lock.path), false);
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P4：capture_rollback Step（workspace 回滚点 + output）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-capture-'));
+    const ws = path.join(base, 'ws');
+    const stateDir = path.join(base, 'state');
+    await fs.mkdir(ws, { recursive: true });
+    try {
+        const pipeline = P3_PIPELINE();
+        let captured = null;
+        const ctx = p4Ctx(pipeline, p4Host({ stateDir }), {
+            workspaceDir: ws,
+            taskId: 'p4-capture',
+            currentState: 'CAPTURE_ROLLBACK',
+            stateManager: { update: async (fn) => { const s = {}; await fn(s); captured = s; } },
+        });
+        const res = await captureRollbackStep.run(ctx);
+        eq(res.reasonCode, 'OK');
+        assert.equal(res.success, false);
+        eq(res.output.rollbackPointCaptured, true);
+        assert.ok(captured.rollbackPoint);
+        assert.ok(['git', 'workspace'].includes(captured.rollbackPoint.mode));
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P4：pre_test_snapshot Step（SNAPSHOT_FAILED + diagnostics.detail）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-snapshot-'));
+    const ws = path.join(base, 'ws');
+    await fs.mkdir(ws, { recursive: true });
+    try {
+        const pipeline = P3_PIPELINE();
+        pipeline.baseFiles = new Map([['main.js', 'expected']]);
+        const ctx = p4Ctx(pipeline, p4Host(), { workspaceDir: ws, currentState: 'PRE_TEST_SNAPSHOT' });
+        const res = await preTestSnapshotStep.run(ctx);
+        eq(res.reasonCode, 'SNAPSHOT_FAILED');
+        assert.equal(res.success, false);
+        assert.match(res.diagnostics.detail, /main\.js/);
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P4：test Step（TEST_FAILED + feedback）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-test-'));
+    const ws = path.join(base, 'ws');
+    await fs.mkdir(ws, { recursive: true });
+    try {
+        const pipeline = P3_PIPELINE();
+        pipeline.runner = { run: async () => ({ success: false, output: 'boom-test', timedOut: false }) };
+        const ctx = p4Ctx(pipeline, p4Host(), { workspaceDir: ws, currentState: 'TEST' });
+        const res = await testStep.run(ctx);
+        eq(res.reasonCode, 'TEST_FAILED');
+        assert.equal(res.success, false);
+        assert.match(res.feedback, /boom-test/);
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P4：sniffTestCommand 特征推断（裸 .py → pytest / test.js → node）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-sniff-'));
+    const py = path.join(base, 'py');
+    const js = path.join(base, 'js');
+    await fs.mkdir(py, { recursive: true });
+    await fs.mkdir(js, { recursive: true });
+    await fs.writeFile(path.join(py, 'test_sample.py'), 'def test_x():\n    assert True\n', 'utf8');
+    await fs.writeFile(path.join(js, 'test.js'), 'console.log(1);\n', 'utf8');
+    try {
+        eq(sniffTestCommand(py), { command: 'pytest', args: ['-q'] });
+        eq(sniffTestCommand(js), { command: 'node', args: ['test.js'] });
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+await ta('P4：sniffTestCommand 空工作区 fail-closed（不回退 npm）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-sniff-empty-'));
+    try {
+        assert.throws(() => sniffTestCommand(base), /无法自动探测测试命令/);
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+await ta('P4：test Step 探测失败 → TEST_FAILED + 明确提示', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-sniff-step-'));
+    const ws = path.join(base, 'ws');
+    await fs.mkdir(ws, { recursive: true });
+    try {
+        const ctx = p4Ctx(P3_PIPELINE(), p4Host({ sniffTestCommand }), { workspaceDir: ws, currentState: 'TEST' });
+        const res = await testStep.run(ctx);
+        eq(res.reasonCode, 'TEST_FAILED');
+        assert.equal(res.success, false);
+        assert.match(res.feedback, /无法自动探测测试命令/);
+        assert.match(res.message, /无法自动探测测试命令/);
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P4：reconcile Step（RECONCILE_FAILED + message）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-reconcile-'));
+    const ws = path.join(base, 'ws');
+    await fs.mkdir(ws, { recursive: true });
+    try {
+        const pipeline = P3_PIPELINE();
+        pipeline.preDigest = new Map([['a.js', 'different-digest']]);
+        pipeline.preProtected = new Map();
+        const ctx = p4Ctx(pipeline, p4Host(), { workspaceDir: ws, currentState: 'RECONCILE' });
+        const res = await reconcileStep.run(ctx);
+        eq(res.reasonCode, 'RECONCILE_FAILED');
+        assert.equal(res.success, false);
+        assert.match(res.message, /测试执行改变了交付物/);
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P4：review Step 零送审（ZERO_REVIEW，全部敏感排除）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-review-'));
+    const ws = path.join(base, 'ws');
+    await fs.mkdir(ws, { recursive: true });
+    try {
+        const pipeline = P3_PIPELINE();
+        pipeline.postDigest = new Map([['.env', 'secret']]);
+        pipeline.postProtected = new Map();
+        const ctx = p4Ctx(pipeline, p4Host(), { workspaceDir: ws, currentState: 'REVIEW' });
+        const res = await reviewStep.run(ctx);
+        eq(res.reasonCode, 'ZERO_REVIEW');
+        assert.equal(res.success, false);
+        assert.match(res.message, /本次无任何文件送模型审查/);
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P4：feedback 跨轮真实流转（REJECTED → 下一轮 writer prompt）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-feedback-'));
+    const ws = path.join(base, 'ws');
+    const stateDir = path.join(base, 'state');
+    await fs.mkdir(ws, { recursive: true });
+    await fs.writeFile(path.join(ws, 'package.json'), JSON.stringify({ name: 'fixture', version: '1.0.0', scripts: { test: 'exit 0' } }), 'utf8');
+    const originalRun = Runner.prototype.run;
+    Runner.prototype.run = async () => ({ success: true, output: 'ok', timedOut: false });
+    try {
+        const writerPrompts = [];
+        let reviewerCalls = 0;
+        const execute = engine.apply({
+            chat: async (agentId, prompt) => {
+                if (agentId === 'writer-agent') {
+                    writerPrompts.push(prompt);
+                    return JSON.stringify({ changed: [{ file: 'main.js', code: 'console.log(1);' }], deleted: [] });
+                }
+                reviewerCalls += 1;
+                return reviewerCalls === 1
+                    ? JSON.stringify({ verdict: 'REJECTED', reasons: ['need fix X'] })
+                    : JSON.stringify({ verdict: 'PASS', reasons: [] });
+            },
+            log: () => { },
+        }, { maxRounds: 3, stateDir });
+        const result = await execute('p4-feedback', ws, 'task');
+        assert.equal(result.success, true, result.message);
+        assert.equal(writerPrompts.length, 2);
+        assert.match(writerPrompts[1], /need fix X/);
+    } finally {
+        Runner.prototype.run = originalRun;
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P5：真实子进程并发锁 fail-closed', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p5-multiproc-'));
+    const stateDir = path.join(base, 'state');
+    const lock = new TaskLock(stateDir, 'p5-mp');
+    try {
+        lock.acquire();
+        const script = "import { TaskLock } from './dist/core/lock.js';"
+            + " const lock = new TaskLock(process.env.LOCK_DIR, 'p5-mp');"
+            + " try { lock.acquire(); console.log('ACQUIRED'); }"
+            + " catch (e) { console.log('FAILED:' + e.message); }";
+        const { stdout } = await execFileAsync('node', ['--input-type=module', '-e', script], {
+            cwd: path.resolve(import.meta.dirname),
+            env: { ...process.env, LOCK_DIR: stateDir },
+            windowsHide: true,
+        });
+        assert.match(stdout, /FAILED:.*并发冲突/);
+    } finally {
+        lock.release();
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P5：锁文件被外部删除后 release 不崩溃', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p5-lockgone-'));
+    const stateDir = path.join(base, 'state');
+    const lock = new TaskLock(stateDir, 'p5-lockgone');
+    try {
+        lock.acquire();
+        await fs.unlink(lock.path);
+        assert.doesNotThrow(() => lock.release());
+        assert.equal(await p5Exists(lock.path), false);
+    } finally {
+        lock.release();
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+console.log(`\n结果：${pass} 通过，${fail} 失败`);process.exit(fail > 0 ? 1 : 0);

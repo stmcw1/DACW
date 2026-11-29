@@ -1,25 +1,8 @@
 /**
- * 沙箱策略层——决定「写手产出的测试代码」在哪里执行。
- *
- * DACW 的执行顺序是「写手落盘 → 运行机测试 → 审查者审计」：
- * 测试在任何审查之前执行，审查（无论模型还是人工）看到的都是已经执行过的代码，
- * 因此审查是【侦探性控制】，绝不是执行前的安全屏障。子代理工具隔离只约束子代理
- * 能否调用宿主工具，同样不能约束测试进程本身。唯一有效的预防性控制是隔离执行：
- *
- *   - mode 'host'（默认，主线）：执行隔离默认关闭——测试以宿主用户全权限运行写手产出的
- *     任意代码（命令白名单只防命令注入，不构成隔离）。
- *   - mode 'auto'（显式配置才生效）：Docker 可用 → 一次性容器执行（见下）；不可用时
- *     不崩溃、不静默降级，而是弹出「是否关闭沙盒」的人类确认（consent 流程）：
- *     用户确认关闭才改为宿主直执并标注安全降级；选择保持或无法确认则 fail-closed 停止。
- *   - mode 'docker'（显式配置）：强制一次性容器执行（无网络、只读根文件系统、非 root/uid 1000、
- *     cap-drop ALL、no-new-privileges、内存/CPU/进程数上限；工作区复制到一次性暂存目录
- *     再挂载，宿主工作区本身不进入容器）；Docker 不可用时拒绝运行（不询问、不降级）。
- *
- * [分叉点] temp-sandbox 线默认 auto + 交互同意；mvp-1 线默认 host。合并时注意默认值冲突。
- *
- * [边界] Docker 容器不是完美隔离：它共享宿主内核，镜像本身必须可信（仅使用
- * 官方镜像或经过审查的镜像），Docker Desktop 的文件共享层也有自身攻击面。
- * mode 'host' 下运行机（runner.ts）的命令白名单只防命令注入，不构成隔离。
+ * 沙箱策略层：决定写手产出的测试代码在哪里执行。测试先于审查，审查是事后控制而非执行前屏障；
+ * 子代理工具隔离不约束测试进程，唯一有效的预防性控制是隔离执行。host=无隔离；
+ * auto=Docker 可用则一次性容器，不可用交互确认降级（拒绝/无回答即 fail-closed）；
+ * docker=强制容器，不可用直接拒绝。Docker 仍共享宿主内核、镜像需可信。
  */
 import { spawn } from 'child_process';
 import * as path from 'path';
@@ -33,19 +16,12 @@ export const SANDBOX_MODES = ['auto', 'docker', 'host'] as const;
 export type SandboxMode = (typeof SANDBOX_MODES)[number];
 
 export interface SandboxConfig {
-    /**
-     * host（默认，主线）：执行隔离默认关闭，测试在宿主用户权限下运行；
-     * auto（显式配置）：Docker 可用则容器化，不可用时交互询问是否降级；
-     * docker（显式配置）：强制容器，不可用时拒绝运行（不询问、不降级）。
-     */
     mode: SandboxMode;
     /** 容器镜像；空串表示按测试命令自动选择官方镜像。 */
     image: string;
     memoryMb: number;
-    /** 允许小数（--cpus 1.5）。 */
     cpus: number;
     pidsLimit: number;
-    /** 容器内 /tmp 的大小上限（MB）。 */
     tmpfsMb: number;
 }
 
@@ -149,11 +125,7 @@ function positiveNumberOr(value: unknown, fallback: number, warnings: string[], 
     return fallback;
 }
 
-/**
- * 归一化沙箱配置；非法字段回退默认值并记录警告（不抛错）。
- * `prefix` 用于插件配置面（如 'config.sandbox'），引擎直连时传 ''。
- * 纯函数，供回归自测。
- */
+/** 归一化沙箱配置：非法字段回退默认值并记录警告（不抛错）；纯函数，供回归自测。 */
 export function normalizeSandboxConfig(raw: unknown, warnings: string[], prefix: string): SandboxConfig {
     const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
     let mode = input.mode;
@@ -170,7 +142,7 @@ export function normalizeSandboxConfig(raw: unknown, warnings: string[], prefix:
     }
     return {
         mode: mode as SandboxMode,
-        image: image.trim(),
+        image: (image as string).trim(),
         memoryMb: positiveIntOr(input.memoryMb, DEFAULT_SANDBOX_CONFIG.memoryMb, warnings, prefix, 'memoryMb'),
         cpus: positiveNumberOr(input.cpus, DEFAULT_SANDBOX_CONFIG.cpus, warnings, prefix, 'cpus'),
         pidsLimit: positiveIntOr(input.pidsLimit, DEFAULT_SANDBOX_CONFIG.pidsLimit, warnings, prefix, 'pidsLimit'),
@@ -178,7 +150,6 @@ export function normalizeSandboxConfig(raw: unknown, warnings: string[], prefix:
     };
 }
 
-/** 按测试命令选择默认官方镜像（仅当 config.sandbox.image 为空时）。 */
 export function defaultImageForCommand(command: string): string {
     switch (command) {
         case 'python':
@@ -195,17 +166,8 @@ export function defaultImageForCommand(command: string): string {
 }
 
 /**
- * 构造 `docker run` 参数（纯函数，供回归自测）。
- *
- * 安全语义：
- *   - `--network none`：容器内无网络；
- *   - `--read-only` + `--tmpfs /tmp:rw,nosuid,size=…m`：根文件系统只读，仅 /tmp 可写；
- *   - `--user 1000:1000`：非 root（node 官方镜像自带 uid 1000 的 node 用户；
- *     其他镜像接受任意数字 uid）+ `-e HOME=/tmp` 保证缓存目录可写；
- *   - `--cap-drop ALL` + `--security-opt no-new-privileges`：最小能力集；
- *   - `--memory/--memory-swap/--cpus/--pids-limit`：资源上限（memory-swap=memory 禁 swap）;
- *   - `--rm` + 随机容器名：一次性容器，超时后可 `docker rm -f` 兜底强杀；
- *   - 工作区被复制到 `stagingDir` 后挂载为 /dacw，宿主工作区本身不进入容器。
+ * 构造 `docker run` 参数（纯函数）：无网络、只读根文件系统、非 root、cap-drop ALL、
+ * no-new-privileges、资源上限、一次性；工作区复制到 stagingDir 后挂载为 /dacw。
  */
 export function buildDockerRunArgv(
     policy: { image: string; memoryMb: number; cpus: number; pidsLimit: number; tmpfsMb: number },
@@ -241,7 +203,6 @@ export function buildDockerRunArgv(
     ];
 }
 
-/** 供日志/结果消息使用的一行策略描述。 */
 export function describePolicy(policy: ExecutionPolicy): string {
     if (policy.kind === 'docker') {
         return `一次性 Docker 容器（image=${policy.image || '按测试命令自动选择'}；无网络、只读根文件系统、非 root、`
@@ -318,12 +279,8 @@ export function detectDocker(timeoutMs = 4000): Promise<{ ok: true; version: str
 }
 
 /**
- * 解析本次调用的执行策略：
- *   - host（默认）→ 直接宿主执行（执行隔离默认关闭；用户已接受无隔离风险）；
- *   - auto → Docker 可用则容器化；不可用返回 blocked——由调用方发起「是否关闭沙盒」的人类确认，
- *     拒绝或无法确认则 fail-closed 停止；
- *   - docker → Docker 不可用返回 blocked（调用方直接拒绝运行，不询问、不降级）。
- * `detect` 可注入（回归测试 / 宿主自定义探测），默认 detectDocker。
+ * 解析本次调用的执行策略：host 直执；auto 在容器不可用时返回 blocked（调用方发起降级
+ * 确认）；docker 在容器不可用时返回 blocked（调用方直接拒绝）。`detect` 可注入。
  */
 export async function resolveExecutionPolicy(
     config: SandboxConfig,

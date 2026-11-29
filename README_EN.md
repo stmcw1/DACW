@@ -15,7 +15,7 @@
 
 Let AI write the code, let machines verify it, and let humans make the final call.
 
-[简体中文](README.md) | English | [Safety](SAFETY_EN.md)
+[简体中文](README.md) | English | [Safety](SAFETY_EN.md) | [Changelog](CHANGELOG_EN.md)
 
 </div>
 
@@ -41,22 +41,23 @@ Writer → Orchestrator (validate / merge / write) → Runner (project tests) �
 - **Secret controls, three layers**: sensitive files are not sent to model review, writer-output credentials are scanned (a hit rejects that round), runner output is redacted (`[REDACTED:<category>]`).
 - **Configurable models**: writer/reviewer configured independently — inherit the parent session, explicit `provider/model`, or local models.
 - **Rollback (human-triggered)**: a rollback point is captured before the task starts; `dacw_rollback` requires `confirm: true` plus human confirmation (headless hosts need `DACW_ROLLBACK_TOKEN`).
+- **2.0.0 state machine**: 10 Steps + a transition table; `success` is true only for `HUMAN_GATE + OK`; `corruptionFlags`/crash recovery go straight to `NEED_HUMAN`; cross-process `O_EXCL` lock with a 10-minute TTL; side-channel events never affect the trunk; changes: [CHANGELOG_EN.md](CHANGELOG_EN.md).
 
 > **Trust boundary**: DACW executes model-generated code. Tests run before review, so review is a detective control; child tool isolation is not a code-execution security boundary. See [SAFETY_EN.md](SAFETY_EN.md).
 
 ## Install
 
-**Prerequisite**: DSH ≥ 0.2.2-rc.2 (current tested version). 0.2.2-rc.1 uses the legacy nested `request` subagent contract; 0.2.2-rc.2 introduces the flattened contract (DACW 1.1.2+ adapts to it). The host must provide the `ctx.subagents`, `agentPresets` and `tools` services. DACW depends on DSH's official `dsh-persona` and `dsh-subagent-spawn-in-process`; no third-party plugins are required.
+**Prerequisite**: DSH ≥ 0.2.2-rc.5 (tested version). 0.2.2-rc.1 uses the legacy nested `request` subagent contract; 0.2.2-rc.2 introduces the flattened contract (DACW 1.1.2+ adapts to it). The host must provide the `ctx.subagents`, `agentPresets` and `tools` services. DACW depends on DSH's official `dsh-persona` and `dsh-subagent-spawn-in-process`; no third-party plugins are required.
 
 Activation probes the required host capabilities and refuses to activate with a "host incompatible" error when any is missing; sandbox and child isolation must be verifiable — any unconfirmable path fails closed. Building requires Node ≥ 24.9; the tested project's dependencies must be installed manually.
 
 ```bash
 node build.mjs                              # build dist/ (Node built-in type stripping, no typescript)
-node selftest.mjs                           # 135 regression vectors
+node selftest.mjs                           # 189 regression vectors
 npm pack --pack-destination ../dacw-pack    # produce the install artifact
 ```
 
-In the DSH plugin manager run `install_bundle` with the tarball's absolute path prefixed by `file:` (e.g. `file:/absolute/path/to/stmcw1-dacw-1.1.2.tgz`). Installation inserts Host row `dacw` (bundle package `@stmcw1/dacw`) into the profile. **Do not install with a directory path** — it bypasses the `files` whitelist and ships sources, tests and build scripts into the profile.
+In the DSH plugin manager run `install_bundle` with the tarball's absolute path prefixed by `file:` (e.g. `file:/absolute/path/to/stmcw1-dacw-2.0.0.tgz`). Installation inserts Host row `dacw` (bundle package `@stmcw1/dacw`) into the profile. **Do not install with a directory path** — it bypasses the `files` whitelist and ships sources, tests and build scripts into the profile.
 
 Upgrade: edit sources → `node build.mjs` → `npm pack` → `remove_bundle` → `install_bundle` the same tarball → restart the Harness.
 
@@ -150,11 +151,11 @@ node build.mjs        # dist/ is generated with Node built-in type stripping; no
 node selftest.mjs     # run build + selftest before submitting changes
 ```
 
-Project layout: `plugin.ts` (Host half), `index.ts` (orchestrator), `runner.ts` (runner), `sandbox.ts` (sandbox policy), `secrets.ts` (secret detection/redaction), `state_manager.ts` (state). Diagram: [docs/dacw-workflow.html](docs/dacw-workflow.html). Config defaults live in `DEFAULT_PLUGIN_CONFIG` (`plugin.ts`) and `DEFAULT_SANDBOX_CONFIG` (`sandbox.ts`); `cordis.patch.yml` can override each field. Experimental project; interfaces and behavior may change.
+Project layout: `plugin.ts` (Host half), `index.ts` (orchestrator), `core/` (state/lock/runner), `workspace/` (filesystem/rollback/marker), `infra/` (sandbox/secrets), `steps/` (10 Steps + shared). Diagram: [docs/dacw-workflow.html](docs/dacw-workflow.html); config defaults live in `DEFAULT_PLUGIN_CONFIG` (`plugin.ts`) and `DEFAULT_SANDBOX_CONFIG` (`infra/sandbox.ts`); `cordis.patch.yml` can override each field; changes and architecture highlights: [CHANGELOG_EN.md](CHANGELOG_EN.md); experimental project; interfaces and behavior may change.
 
 ## Status
 
-Experimental developer preview (current release `v1.1.2`, bundle `@stmcw1/dacw`): the build smoke check and 135 regression vectors pass; `v1.1.2` adapts to the DSH 0.2.2-rc.5 flattened subagent contract (fixing writer-subagent startup failure), and `v1.1.1` fixed leftover root-level foundation files after rollback (compatible with 1.1.0 state). Execution isolation is off by default (`host`). Known limitations: [ROADMAP.md](ROADMAP.md) section "4b". `2.0.0` (engine refactor) is planned.
+Experimental developer preview (current release `v2.0.0`, bundle `@stmcw1/dacw`): the build smoke check and 189 regression vectors pass; `v2.0.0` is the engine refactor (Step pipeline + transition-table state machine), incompatible with 1.x state files; old tasks cannot be rolled back and must be re-run with 2.0.0; `v1.1.2` adapts to the DSH 0.2.2-rc.5 flattened subagent contract. Execution isolation is off by default (`host`). Known limitations: [ROADMAP.md](ROADMAP.md) section "4b".
 
 ## License
 
