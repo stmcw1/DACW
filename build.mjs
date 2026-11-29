@@ -10,7 +10,7 @@ const root = path.dirname(fileURLToPath(import.meta.url));
 const outDir = path.join(root, 'dist');
 
 const SOURCES = [
-  'index.ts', 'runner.ts', 'sandbox.ts', 'secrets.ts', 'state_manager.ts', 'marker.ts', 'workspace_fs.ts', 'rollback.ts', 'plugin.ts',
+  'index.ts', 'runner.ts', 'sandbox.ts', 'secrets.ts', 'state_manager.ts', 'marker.ts', 'lock.ts', 'workspace_fs.ts', 'rollback.ts', 'plugin.ts',
   'steps/shared.ts', 'steps/sandbox_check.ts', 'steps/capture_rollback.ts', 'steps/generate.ts', 'steps/secret_scan.ts',
   'steps/merge.ts', 'steps/pre_test_snapshot.ts', 'steps/test.ts', 'steps/reconcile.ts', 'steps/review.ts', 'steps/human_gate.ts',
 ];

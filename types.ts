@@ -112,6 +112,10 @@ export interface StepHost {
     reviewerPrompt: string;
 }
 
+/** 旁路事件：状态迁移完成后通知订阅者，不参与主干判定。 */
+export type TransitionEvent = { from: State; event: ReasonCode; to: State };
+export type TransitionListener = (event: TransitionEvent) => void;
+
 /** feedback 入参：WorkflowState.feedback 的只读快照，与 StepResult.feedback 出参对称。 */
 export interface StepContext {
     currentState: State;

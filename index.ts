@@ -14,7 +14,8 @@ import * as crypto from 'crypto';
 import { Runner } from './runner';
 import { StateManager } from './state_manager';
 import type { StateChecksumFn, WorkflowState } from './state_manager';
-import type { PipelineState, ReasonCode, State, StepContext, StepHost, StepOutput, StepResult } from './types';
+import type { PipelineState, ReasonCode, State, StepContext, StepHost, StepOutput, StepResult, TransitionEvent, TransitionListener } from './types';
+import { TaskLock } from './lock';
 import { DEFAULT_SANDBOX_CONFIG, buildSandboxConsentRequest, describePolicy, detectDocker, normalizeSandboxConfig, resolveExecutionPolicy } from './sandbox';
 import type { ExecutionPolicy, SandboxConfig, SandboxConsentRequest, SandboxConsentResult } from './sandbox';
 import { scanWriterOutputForSecrets } from './secrets';
@@ -79,6 +80,8 @@ export interface EngineOptions {
     stateChecksumFn: StateChecksumFn | null;
     /** 沙盒探测函数（回归测试 / 宿主自定义）；null 表示使用内置 detectDocker。 */
     sandboxDetect: SandboxDetector | null;
+    /** 旁路迁移事件监听器；订阅者异常由 emitTransition 捕获，不影响主干。 */
+    transitionListeners: readonly TransitionListener[];
 }
 
 export const DEFAULT_ENGINE_OPTIONS: EngineOptions = {
@@ -99,6 +102,7 @@ export const DEFAULT_ENGINE_OPTIONS: EngineOptions = {
     secretScanEnabled: true,
     stateChecksumFn: null,
     sandboxDetect: null,
+    transitionListeners: [],
 };
 
 function positiveInt(value: unknown, fallback: number): number {
@@ -133,7 +137,17 @@ export function resolveEngineOptions(partial?: Partial<EngineOptions> | null): E
         secretScanEnabled: partial.secretScanEnabled !== false,
         stateChecksumFn: typeof partial.stateChecksumFn === 'function' ? partial.stateChecksumFn : null,
         sandboxDetect: typeof partial.sandboxDetect === 'function' ? partial.sandboxDetect : null,
+        transitionListeners: Array.isArray(partial.transitionListeners)
+            ? partial.transitionListeners.filter((listener): listener is TransitionListener => typeof listener === 'function')
+            : [],
     };
+}
+
+/** 旁路事件：逐个通知订阅者；任何订阅者抛错都被吞掉，绝不中断主干。 */
+export function emitTransition(event: TransitionEvent, listeners?: readonly TransitionListener[] | null): void {
+    for (const listener of listeners ?? []) {
+        try { listener(event); } catch { }
+    }
 }
 
 const FOUNDATION_REVIEW_FILES = ['package.json', 'pyproject.toml', 'setup.py', 'Cargo.toml', 'go.mod', 'tsconfig.json'];
@@ -542,6 +556,8 @@ interface RunContext {
     startTime: number;
     conversation: ConversationOps;
     rewriteCount: number;
+    lock?: TaskLock;
+    listeners?: readonly TransitionListener[];
 }
 
 function makeStepContext(run: RunContext): StepContext {
@@ -602,6 +618,7 @@ function regulateNext(run: RunContext, from: State, result: StepResult, next: St
 
 /** 主干循环：只负责「取 Step → 断言 → 合并 → 迁移 → 持久化」。 */
 export async function runStateMachine(run: RunContext): Promise<void> {
+    try {
     while (run.state.currentState !== 'NEED_HUMAN') {
         if (run.state.corruptionFlags?.length) {
             const message = `状态文件损坏（flags: ${run.state.corruptionFlags.join(', ')}），需人工介入`;
@@ -635,6 +652,10 @@ export async function runStateMachine(run: RunContext): Promise<void> {
         if (next === 'GENERATE') run.state.round = run.rewriteCount + 1;
         await persistStep(run, from, result, next);
         run.state.currentState = next;
+        emitTransition({ from, event: result.reasonCode, to: next }, run.listeners);
+    }
+    } finally {
+        run.lock?.release();
     }
 }
 
@@ -675,8 +696,16 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
     const STATE_DIR = options.stateDir ?? path.join(os.tmpdir(), 'dacw-state');
     const stateManager = new StateManager(STATE_DIR, rawTaskId, workspaceDir, options.stateChecksumFn ?? undefined);
     const conversation: ConversationOps = NOOP_CONVERSATION;
+    const lock = new TaskLock(STATE_DIR, rawTaskId);
+    lock.acquire();
     // 崩溃恢复：已存在的 running 态不重跑，标记 corruptionFlags 后由主干直接转 NEED_HUMAN。
-    const resumed = await stateManager.load();
+    let resumed: WorkflowState | null;
+    try {
+        resumed = await stateManager.load();
+    } catch (e) {
+        lock.release();
+        throw e;
+    }
     let state: WorkflowState;
     if (resumed) {
         state = resumed;
@@ -684,7 +713,12 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
             state.corruptionFlags = [...(state.corruptionFlags ?? []), 'crash_during_running'];
         }
     } else {
-        state = await stateManager.init(taskPrompt);
+        try {
+            state = await stateManager.init(taskPrompt);
+        } catch (e) {
+            lock.release();
+            throw e;
+        }
     }
     const pipeline: PipelineState = {
         baseFiles: new Map<string, string>(),
@@ -705,6 +739,7 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
     const run = {
         stateManager, state, pipeline, options, workspaceDir,
         taskId: rawTaskId, startTime, conversation, rewriteCount: 0,
+        lock, listeners: options.transitionListeners,
     } as RunContext;
     run.host = makeHost(context, options, taskPrompt, STATE_DIR, run);
     const files = () => run.pipeline.finalFiles ?? Array.from(run.pipeline.baseFiles.keys());
