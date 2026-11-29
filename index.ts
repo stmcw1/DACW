@@ -19,6 +19,16 @@ import type { ExecutionPolicy, SandboxConfig, SandboxConsentRequest, SandboxCons
 import { scanWriterOutputForSecrets } from './secrets';
 import { enumerateWorkspace, fingerprintProtectedDirs, diffDigest, safeWriteFile, safeReadForReview, safeReadBufferForReview, safeCleanWorkspace, resolveInsideWorkspace, touchesRiskyDir, isFoundationName } from './workspace_fs';
 import { captureRollbackPoint } from './rollback';
+import * as sandboxCheckStep from './steps/sandbox_check';
+import * as captureRollbackStep from './steps/capture_rollback';
+import * as generateStep from './steps/generate';
+import * as secretScanStep from './steps/secret_scan';
+import * as mergeStep from './steps/merge';
+import * as preTestSnapshotStep from './steps/pre_test_snapshot';
+import * as testStep from './steps/test';
+import * as reconcileStep from './steps/reconcile';
+import * as reviewStep from './steps/review';
+import * as humanGateStep from './steps/human_gate';
 
 export { isValidWorkspaceMarker } from './marker';
 export { enumerateWorkspace, fingerprintProtectedDirs, diffDigest, listRootFoundationFiles } from './workspace_fs';
@@ -429,541 +439,147 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
     logSystem(context, '启动 DACW (防御性智能体编程工作流, 输出协议 v2)...');
     logModelConfig(context, options.roleModels);
     const STATE_DIR = options.stateDir ?? path.join(os.tmpdir(), 'dacw-state');
-    // 状态校验默认 SHA-256；回滚必须与写入使用同一 checksumFn（plugin 从 resolveEngineOptions 透传）。
     const stateManager = new StateManager(STATE_DIR, rawTaskId, workspaceDir, options.stateChecksumFn ?? undefined);
-
-    // 沙盒策略在 stateManager.init 之后解析：blocked 时需要记录 NEED_HUMAN 状态并等待人类确认。
-    let sandboxPlan: ExecutionPolicy;
-    let sandboxDisabledByConsent = false;
-    let runner: Runner;
-
-    let baseFiles = new Map<string, string>();
-    /** 对账后的最终交付清单；null 表示本轮尚未完成对账（此时回退到写手基线清单）。 */
-    let finalFiles: string[] | null = null;
     const conversation: ConversationOps = NOOP_CONVERSATION;
     let feedback: string | null = null;
-    const files = () => finalFiles ?? Array.from(baseFiles.keys());
-    /** 回滚点是否真实捕获成功（供 dacw_run 结果准确报告 rollback_available）。 */
-    let rollbackPointCaptured = false;
-    const finish = (success: boolean, message: string, round: number) =>
-        ({ success, message, status: 'NEED_HUMAN' as const, round, files: files(), rollbackPointCaptured });
-    const abortError = () => {
-        const err = new Error('工作流已被取消（调用方中断）');
-        (err as any).isAbort = true;
-        return err;
+
+    // TODO(P3): 替换为 mergeAndRebuild 不可变视图
+    const runtime: any = {
+        context,
+        options,
+        taskPrompt,
+        stateDir: STATE_DIR,
+        stateManager,
+        conversation,
+        startTime,
+        round: 1,
+        baseFiles: new Map<string, string>(),
+        finalFiles: null,
+        sandboxPlan: null,
+        runner: null,
+        sandboxDisabledByConsent: false,
+        rollbackPointCaptured: false,
+        abortError: () => {
+            const err = new Error('工作流已被取消（调用方中断）');
+            (err as any).isAbort = true;
+            return err;
+        },
+        log: {
+            progress: (phase: string) => logProgress(context, runtime.round, options.maxRounds, startTime, phase),
+            system: (msg: string) => logSystem(context, msg),
+            success: (msg: string) => logSuccess(context, msg),
+            error: (msg: string) => logError(context, msg),
+        },
+        safeChat: (agentId: string, prompt: string, contextStr: string, timeoutMs: number, maxAttempts: number) =>
+            safeChat(context, agentId, prompt, contextStr, timeoutMs, maxAttempts),
+        buildWriterPrompt: (tp: string, base: Map<string, string>, fb: string | null, max: number) =>
+            buildWriterPrompt(tp, base, fb, max),
+        chatTimeoutFor: (base: Map<string, string>) => chatTimeoutFor(base, options),
+        chatTimeoutForChars: (chars: number) => chatTimeoutForChars(chars, options),
+        parseWriterDelta,
+        mergeDelta,
+        parseReviewVerdict,
+        isSensitiveReviewFile,
+        sniffTestCommand,
+        formatDigestDiff,
+        buildManifest,
+        foundationReviewFiles: FOUNDATION_REVIEW_FILES,
+        lockReviewDigestSet: LOCK_REVIEW_DIGEST_SET,
+        suspiciousRe: SUSPICIOUS_RE,
+        reviewerPrompt: REVIEWER_PROMPT,
     };
+    const pipelineState: any = {
+        baseFiles: runtime.baseFiles,
+        finalFiles: null,
+        sandboxPlan: null,
+        runner: null,
+        rollbackPointCaptured: false,
+        sandboxDisabledByConsent: false,
+        resultMessage: null,
+        success: false,
+        runtime,
+    };
+    const ctx: any = {
+        currentState: 'INIT',
+        taskId: rawTaskId,
+        workspaceDir,
+        stateManager,
+        sandboxPlan: null,
+        round: 0,
+        feedback: null,
+        pipelineState,
+    };
+    const files = () => runtime.finalFiles ?? Array.from(runtime.baseFiles.keys());
+    const finish = (success: boolean, message: string, round: number) =>
+        ({ success, message, status: 'NEED_HUMAN' as const, round, files: files(), rollbackPointCaptured: runtime.rollbackPointCaptured });
 
     try {
         await stateManager.init(taskPrompt);
 
-        // 测试执行策略只解析一次：auto 在 Docker 不可用时交互确认降级；docker 不可用直接拒绝（不降级）。
-        sandboxPlan = await resolveExecutionPolicy(options.sandbox, options.sandboxDetect ?? detectDocker);
-        logSystem(context, `🛡️ 测试执行策略：${describePolicy(sandboxPlan)}`);
-        if (sandboxPlan.kind === 'blocked' && sandboxPlan.mode === 'auto') {
-            const consentRequest = buildSandboxConsentRequest(sandboxPlan);
-            logError(context, `[沙盒] ${consentRequest.message}\n${consentRequest.detail}`);
-            let consent: SandboxConsentResult;
-            if (typeof context.askUserQuestion === 'function') {
-                try {
-                    consent = await context.askUserQuestion(consentRequest);
-                } catch (e: any) {
-                    consent = { decision: 'unavailable', reason: `交互确认失败：${e?.message ?? String(e)}` };
-                }
-            } else {
-                consent = { decision: 'unavailable', reason: '宿主未提供交互确认能力（ctx.userQuestions 不可用）' };
-            }
-            if (consent.decision === 'disable_sandbox') {
-                sandboxDisabledByConsent = true;
-                sandboxPlan = { kind: 'host' };
-                logError(context, '[安全降级] 用户已确认关闭沙盒模式：本次运行将以宿主用户全权限执行 AI 生成的测试代码，直接接触宿主系统。');
-            } else {
-                const why = consent.decision === 'keep_sandbox' ? '用户选择保持沙盒模式（取消本次运行）' : consent.reason;
-                const message = `${consentRequest.message}\n${consentRequest.detail}\n处理结果：未关闭沙盒（${why}）。`
-                    + '已拒绝运行，未在宿主执行任何测试代码。可安装/启动 Docker 后重试；'
-                    + '或在明确接受风险后显式设置 config.sandbox.mode: "host"（宿主直执，无隔离）。';
-                await stateManager.update((s) => { s.status = 'NEED_HUMAN'; s.lastError = '沙盒不可用且未获关闭确认，测试未执行'; });
-                logError(context, message);
-                return finish(false, message, 0);
-            }
-        } else if (sandboxPlan.kind === 'blocked') {
-            // docker（显式要求容器）：不可用时直接拒绝，不进入交互询问、不降级。
-            const message = `sandbox.mode="docker" 要求容器执行，但 Docker 不可用：${sandboxPlan.reason}。`
-                + '已拒绝运行，未在宿主执行任何测试代码（不询问、不静默降级）。'
-                + '请安装/启动 Docker 后重试；或显式设置 sandbox.mode: "auto"（不可用时交互确认）或 "host"（接受宿主执行风险）。';
-            await stateManager.update((s) => { s.status = 'NEED_HUMAN'; s.lastError = 'docker 模式不可用，测试未执行'; });
-            logError(context, message);
-            return finish(false, message, 0);
-        }
-        runner = new Runner(workspaceDir, sandboxPlan);
-        if (sandboxPlan.kind === 'host' && !sandboxDisabledByConsent && options.sandboxExplicit) {
-            logError(context, '[警告] 你显式配置了 sandbox.mode="host"：测试将以宿主用户全权限直接执行（无隔离），'
-                + '写手产出的任意代码——包括 package.json 的 test/pretest 等脚本——都将在你的账号下运行。'
-                + '子代理工具隔离与审查者审计均不构成对测试进程的约束。');
-        }
-
-        // 捕获回滚点：git 记录 HEAD，否则整目录备份；捕获失败 → fail-closed（任务不启动）。
-        try {
-            const rollbackPoint = await captureRollbackPoint(workspaceDir, STATE_DIR, rawTaskId);
-            await stateManager.update((s) => { s.rollbackPoint = rollbackPoint; });
-            rollbackPointCaptured = true;
-            logSystem(context, `🔄 回滚点已记录：${rollbackPoint.mode === 'git'
-                ? `git ${rollbackPoint.ref}`
-                : `workspace 备份 ${rollbackPoint.ref}`}`);
-        } catch (e: any) {
-            await stateManager.update((s) => {
-                s.status = 'NEED_HUMAN';
-                s.lastError = `回滚点捕获失败：${e.message}`;
-            });
-            logError(context, `回滚点捕获失败，本次任务不启动：${e.message}`);
-            return finish(false, `无法记录回滚点（${e.message}），本次任务不启动`, 0);
-        }
+        let res = await sandboxCheckStep.run(ctx);
+        if (!res.success) return finish(false, res.message ?? '沙盒策略不可用', 0);
+        res = await captureRollbackStep.run(ctx);
+        if (!res.success) return finish(false, res.message ?? '回滚点捕获失败', 0);
 
         for (let round = 1; round <= options.maxRounds; round++) {
             await stateManager.update((s) => { s.round = round; });
-            finalFiles = null;
+            // TODO(P3): 强制走不可变重建
+            runtime.round = round;
+            runtime.finalFiles = null;
             conversation.checkpoint();
+            ctx.round = round;
+            ctx.feedback = feedback;
 
-            logProgress(context, round, options.maxRounds, startTime, '写手思考中...');
-            const writerOutcome = await safeChat(
-                context, 'writer-agent',
-                buildWriterPrompt(taskPrompt, baseFiles, feedback, options.manifestMaxEntries),
-                '', chatTimeoutFor(baseFiles, options), options.chatMaxAttempts);
-
-            if (!writerOutcome.ok) {
-                if (writerOutcome.aborted) throw abortError();
-                logError(context, `写手调用失败：${writerOutcome.reason}`);
-                feedback = `[系统警告] 写手调用失败：${writerOutcome.reason}。\n请严格按输出协议 v2 输出 JSON。`;
-                await stateManager.update((s) => { s.lastError = `写手阶段调用失败：${writerOutcome.reason}`; });
-                await conversation.discardSinceCheckpoint();
+            res = await generateStep.run(ctx);
+            if (res.reasonCode === 'ABORTED') throw runtime.abortError();
+            if (!res.success) {
+                feedback = res.feedback ?? feedback;
+                ctx.feedback = feedback;
                 continue;
             }
 
-            let delta: WriterDelta;
-            try {
-                delta = parseWriterDelta(writerOutcome.text, options.writerOutputMaxChars);
-            } catch (e: any) {
-                logError(context, `写手输出解析失败：${e.message}`);
-                feedback = `[系统警告] 上一次写手阶段输出无法解析：${e.message}。\n请务必严格按输出协议 v2 输出合法 JSON（兼容旧版全量数组）。`;
-                await stateManager.update((s) => { s.lastError = `写手阶段崩溃：${e.message}`; });
-                await conversation.discardSinceCheckpoint();
+            res = await secretScanStep.run(ctx);
+            if (!res.success) {
+                feedback = res.feedback ?? feedback;
+                ctx.feedback = feedback;
                 continue;
             }
 
-            // 秘密扫描：命中即拒绝本轮（不落盘/不测试），反馈只写「文件+类别」，绝不回显原文。
-            if (options.secretScanEnabled) {
-                const secretHit = scanWriterOutputForSecrets(delta);
-                await stateManager.update((s) => {
-                    s.secretScanHits = secretHit ? [`${secretHit.file}:${secretHit.category}`] : null;
-                });
-                if (secretHit) {
-                    logError(context, `[秘密扫描] 写手输出命中凭据模式：${secretHit.file}（${secretHit.category}）；本轮已拒绝（不落盘、不测试、不记录原文）。`);
-                    await stateManager.update((s) => { s.lastError = `[秘密扫描] ${secretHit.file} 命中凭据类别 ${secretHit.category}，本轮已拒绝`; });
-                    feedback = `[系统警告] 上一轮输出被秘密扫描拒绝：文件 ${secretHit.file} 命中凭据类别「${secretHit.category}」。`
-                        + '请移除真实密钥/凭据（反馈与日志不会回显密钥原文），改用环境变量或占位符后，'
-                        + '按输出协议 v2 重新输出本轮变更。';
-                    await conversation.discardSinceCheckpoint();
+            await mergeStep.run(ctx);
+
+            res = await preTestSnapshotStep.run(ctx);
+            if (!res.success) return finish(false, res.message ?? '测试前快照失败', round);
+
+            res = await testStep.run(ctx);
+            if (!res.success) {
+                feedback = res.feedback ?? feedback;
+                ctx.feedback = feedback;
+                continue;
+            }
+
+            res = await reconcileStep.run(ctx);
+            if (!res.success) return finish(false, res.message ?? '测试后对账失败', round);
+
+            ctx.feedback = feedback;
+            res = await reviewStep.run(ctx);
+            if (res.reasonCode === 'ABORTED') throw runtime.abortError();
+            if (!res.success) {
+                if (res.reasonCode === 'REVIEWER_FAILED' || res.reasonCode === 'REJECTED') {
+                    feedback = res.feedback ?? feedback;
+                    ctx.feedback = feedback;
                     continue;
                 }
-            } else {
-                logError(context, '[安全降级] secretScanEnabled=false：写手输出秘密扫描已关闭，'
-                    + '密钥可能进入代码/审查上下文；请仅在完全可信的场景下使用。');
-                await stateManager.update((s) => {
-                    s.secretScanHits = null;
-                    s.lastError = '[安全降级] secretScanEnabled=false：本次运行未做写手输出秘密扫描';
-                });
+                return finish(false, res.message ?? '审查未通过', round);
             }
 
-            try {
-                // 全量模式替换整个基线；受保护文件删除拦截——逻辑收敛于可测的 mergeDelta
-                const nextBase = mergeDelta(baseFiles, delta, workspaceDir);
-
-                // 清理后写入整个合并集（不变量：工作区内容 === 基线合并集）
-                await safeCleanWorkspace(workspaceDir);
-                for (const [rel, content] of nextBase) {
-                    await safeWriteFile(workspaceDir, rel, content);
-                }
-                baseFiles = nextBase;
-
-                logSuccess(context, delta.legacyFull
-                    ? `写手已输出全量 ${delta.changed.length} 个文件（旧版格式，基线替换）`
-                    : `写手输出变更：+改 ${delta.changed.length} 个，-删 ${delta.deleted.length} 个（基线共 ${baseFiles.size} 文件）`);
-                await stateManager.update((s) => { s.writtenFiles = buildManifest(baseFiles, options.manifestMaxEntries).replace(/\n/g, ', '); });
-            } catch (e: any) {
-                logError(context, `写手输出合并/落盘失败：${e.message}`);
-                // 清理或写入中途失败 => 工作区与基线可能不一致；继续运行只会测试残缺工作区，fail-closed 转人工
-                throw new Error(`工作区落盘崩溃，一致性已破坏：${e.message}`);
-            }
-
-            // 测试前快照（对账基准）：以「基线 ∪ 地基文件」磁盘快照为期望状态，
-            // 否则地基文件会被 diff 误判为新增。
-            const baseDigest = new Map<string, string>();
-            for (const [rel, content] of baseFiles) {
-                baseDigest.set(rel.split(path.sep).join('/'), crypto.createHash('sha256').update(content, 'utf8').digest('hex'));
-            }
-            let preDigest: Map<string, string>;
-            let preProtected: Map<string, string>;
-            try {
-                preDigest = await enumerateWorkspace(workspaceDir);
-                preProtected = await fingerprintProtectedDirs(workspaceDir);
-            } catch (e: any) {
-                await stateManager.update((s) => { s.status = 'NEED_HUMAN'; s.lastError = `测试前快照失败：${e.message}`; });
-                logError(context, `测试前快照失败（工作区不可完整枚举），强制转人工：${e.message}`);
-                return finish(false, `无法建立测试前快照（工作区不可完整枚举），需人工介入：${e.message}`, round);
-            }
-            const baselineMismatch: string[] = [];
-            for (const [rel, digest] of baseDigest) {
-                if (preDigest.get(rel) !== digest) baselineMismatch.push(rel);
-            }
-            if (baselineMismatch.length > 0) {
-                const detail = baselineMismatch.slice(0, 20).join(', ')
-                    + (baselineMismatch.length > 20 ? ` …（共 ${baselineMismatch.length} 个）` : '');
-                await stateManager.update((s) => { s.status = 'NEED_HUMAN'; s.lastError = `落盘后基线校验失败：${detail}`; });
-                logError(context, `落盘后基线校验失败（工作区与基线不一致），强制转人工：${detail}`);
-                return finish(false, `写入后的工作区与基线不一致（${baselineMismatch.length} 个文件），需人工介入：${detail}`, round);
-            }
-
-            logProgress(context, round, options.maxRounds, startTime, '运行机测试中...');
-            const sniffed = sniffTestCommand(workspaceDir);
-            const testRun = await runner.run(sniffed.command, sniffed.args);
-            await stateManager.update((s) => { s.testResult = testRun.output; });
-
-            if (!testRun.success) {
-                logError(context, `测试未通过，打回重写。运行机输出：\n${testRun.output}`);
-                const timeoutHint = testRun.timedOut ? '\n[注意] 本次为执行超时，请检查是否存在死循环、阻塞式 I/O 或等待用户输入。' : '';
-                feedback = `[上一轮测试失败日志，请修复]${timeoutHint}\n${testRun.output}`;
-                continue;
-            }
-            logSuccess(context, '测试通过！');
-
-            // 测试后对账（不变量 6）：测试可能改写工作区，审查对象必须 === 最终交付物。
-            logProgress(context, round, options.maxRounds, startTime, '测试后对账中...');
-            let postDigest: Map<string, string>;
-            let postProtected: Map<string, string>;
-            try {
-                postDigest = await enumerateWorkspace(workspaceDir);
-                postProtected = await fingerprintProtectedDirs(workspaceDir);
-            } catch (e: any) {
-                await stateManager.update((s) => { s.status = 'NEED_HUMAN'; s.lastError = `测试后对账失败：${e.message}`; });
-                logError(context, `测试后对账失败（最终交付物不可完整枚举），强制转人工：${e.message}`);
-                return finish(false, `测试后无法枚举最终交付物（工作区不可完整枚举），需人工介入：${e.message}`, round);
-            }
-            const digestDiff = diffDigest(preDigest, postDigest);
-            if (digestDiff.length > 0) {
-                const message = `测试后对账不通过：测试执行改变了交付物（${digestDiff.length} 处差异），`
-                    + `已阻止进入审查，需人工介入。\n${formatDigestDiff(digestDiff)}`;
-                await stateManager.update((s) => { s.status = 'NEED_HUMAN'; s.lastError = message; });
-                logError(context, message);
-                return finish(false, message, round);
-            }
-            // 根级 .git / node_modules 的「存在性 + 顶层条目列表」指纹对账（不递归内容）。
-            const protectedDiff = diffDigest(preProtected, postProtected);
-            if (protectedDiff.length > 0) {
-                const message = `测试后对账不通过：根级受保护目录（.git / node_modules）在测试期被改动`
-                    + `（${protectedDiff.length} 处差异），已阻止进入审查，需人工介入。\n${formatDigestDiff(protectedDiff)}`;
-                await stateManager.update((s) => { s.status = 'NEED_HUMAN'; s.lastError = message; });
-                logError(context, message);
-                return finish(false, message, round);
-            }
-            finalFiles = Array.from(postDigest.keys());
-            logSuccess(context, `测试后对账通过：${postDigest.size} 个交付文件与基线一致`);
-
-            logProgress(context, round, options.maxRounds, startTime, '审查员代码审计中...');
-            let actualCodes = '';
-            let readFailed = false;
-            let readErrorMsg = '';
-            let reviewTruncated = false;   // 审查输入被字符上限截断（单文件 / 总输入）
-            let reviewPartial = false;     // G2：锁文件只送 SHA256 摘要——不构成语义审查
-            /** 记录审查循环实际遍历到的键集（与 postDigest / finalFiles 做三边界一致性断言）。 */
-            const iteratedKeys: string[] = [];
-            /** 敏感文件默认不送模型审查：记录被排除的键（文件仍交付，finalFiles 保留完整清单）。 */
-            const reviewExcluded = new Set<string>();
-            /** G1：截断/未送审明细，用于 fail-closed 说明。 */
-            const truncatedFiles: string[] = [];
-            const unreviewedFiles: string[] = [];
-            const lockDigestFiles: string[] = [];
-
-            // 审查输入有上限：超出时按文件头截断并在 payload 标记，避免撑爆请求或误报为轮次耗尽。
-            const appendReviewChunk = (chunk: string): boolean => {
-                const remaining = options.reviewInputMaxChars - actualCodes.length;
-                if (chunk.length <= remaining) {
-                    actualCodes += chunk;
-                    return true;
-                }
-                if (remaining > 200) actualCodes += chunk.slice(0, remaining) + '\n[...DACW 审查输入达到上限，后续内容已截断...]';
-                else actualCodes += '\n[...DACW 审查输入达到上限，余下内容未送入审查...]';
-                reviewTruncated = true;
-                logError(context, `审查输入超过 ${options.reviewInputMaxChars} 字符上限，已截断；结论将附带人工确认提示。`);
-                return false;
-            };
-            const appendReviewFile = (label: string, code: string): boolean => {
-                let capped = code;
-                if (code.length > options.reviewFileMaxChars) {
-                    capped = code.slice(0, options.reviewFileMaxChars)
-                        + `\n[...DACW 单文件超过 ${options.reviewFileMaxChars} 字符，已截断...]`;
-                    reviewTruncated = true;
-                    truncatedFiles.push(`${label}（截断于 ${options.reviewFileMaxChars} 字符，原文件 ${code.length} 字符）`);
-                }
-                return appendReviewChunk(`\n\n--- 文件: ${label} ---\n${capped}`);
-            };
-            /** 截断/摘要送审的完整说明——未送审文件、单文件截断位置、总输入上限。 */
-            const describeReviewIncompleteness = (): string => {
-                const lines: string[] = [];
-                lines.push(`审查不完整：reviewTruncated=${reviewTruncated}，reviewPartial=${reviewPartial}。`);
-                if (unreviewedFiles.length > 0) {
-                    const shown = unreviewedFiles.slice(0, 20).join(', ');
-                    lines.push(`未送审文件（${unreviewedFiles.length}）：${shown}${unreviewedFiles.length > 20 ? ' …' : ''}`);
-                }
-                if (truncatedFiles.length > 0) {
-                    const shown = truncatedFiles.slice(0, 20).join('；');
-                    lines.push(`单文件截断（${truncatedFiles.length}）：${shown}${truncatedFiles.length > 20 ? ' …' : ''}`);
-                }
-                if (lockDigestFiles.length > 0) {
-                    lines.push(`仅摘要送审的锁文件（${lockDigestFiles.length}）：${lockDigestFiles.join(', ')}`
-                        + '（锁文件完整性由测试前后 SHA256 对账保证，未送语义审查）');
-                }
-                lines.push(`总输入上限：${actualCodes.length}/${options.reviewInputMaxChars} 字符`
-                    + (actualCodes.length >= options.reviewInputMaxChars ? '（已达上限）' : ''));
-                return lines.join('\n');
-            };
-
-            try {
-                const reviewed = new Set<string>();
-                const reviewKeys = Array.from(postDigest.keys());
-                // 审查输入只来自对账后的最终清单（不变量 6）；每个文件都从磁盘读当前内容，不复用内存基线。
-                for (let i = 0; i < reviewKeys.length; i += 1) {
-                    const rel = reviewKeys[i];
-                    const relDisplay = rel.split(path.sep).join('/');
-                    // 敏感文件：内容不进入审查输入（仍交付、仍在 files 清单中），记入 reviewExcluded 供 F3 与 message 使用。
-                    if (isSensitiveReviewFile(relDisplay)) {
-                        reviewExcluded.add(relDisplay);
-                        logError(context, `[审查排除] 敏感文件未送入模型审查：${relDisplay}（仍在交付清单中，请人工审阅）`);
-                        continue;
-                    }
-                    iteratedKeys.push(rel);
-                    // 锁文件只送 SHA256 摘要（下方单独处理），避免超大文件挤占审查输入
-                    if (LOCK_REVIEW_DIGEST_SET.has(relDisplay)) continue;
-                    try {
-                        const code = await safeReadForReview(workspaceDir, rel);
-                        if (!appendReviewFile(relDisplay, code)) {
-                            // 总输入上限截断——记录当前文件与其余未送审文件（fail-closed 明细）。
-                            truncatedFiles.push(`${relDisplay}（受总输入上限 ${options.reviewInputMaxChars} 字符限制，未能完整送审）`);
-                            const remainingKeys = reviewKeys.slice(i + 1).map((key) => key.split(path.sep).join('/'));
-                            // 截断后剩余敏感文件补记 reviewExcluded（不混入「未送审」清单，避免放行时标错原因）。
-                            for (const key of remainingKeys) {
-                                if (isSensitiveReviewFile(key)) reviewExcluded.add(key);
-                            }
-                            unreviewedFiles.push(...remainingKeys.filter((key) => !isSensitiveReviewFile(key)));
-                            break;
-                        }
-                        reviewed.add(relDisplay);
-                    } catch (e: any) {
-                        readFailed = true;
-                        readErrorMsg = `读取文件 ${relDisplay} 失败: ${e.message}`;
-                        break;
-                    }
-                }
-
-                if (!readFailed) {
-                    for (const f of FOUNDATION_REVIEW_FILES) {
-                        if (reviewed.has(f)) continue;
-                        if (!fsSync.existsSync(path.join(path.resolve(workspaceDir), f))) continue;
-                        try {
-                            const code = await safeReadForReview(workspaceDir, f);
-                            if (!appendReviewFile(`${f}（地基文件）`, code)) {
-                                truncatedFiles.push(`${f}（地基文件，受总输入上限 ${options.reviewInputMaxChars} 字符限制）`);
-                                break;
-                            }
-                            reviewed.add(f);
-                        } catch (e: any) {
-                            readFailed = true;
-                            readErrorMsg = `读取地基文件 ${f} 失败: ${e.message}`;
-                            break;
-                        }
-                    }
-                    // 锁文件只送 SHA256 摘要；G2：摘要送审不构成语义审查，标记 reviewPartial 并记录明细。
-                    for (const f of LOCK_REVIEW_DIGEST_FILES) {
-                        if (!fsSync.existsSync(path.join(path.resolve(workspaceDir), f))) continue;
-                        try {
-                            const digest = crypto.createHash('sha256').update(await safeReadBufferForReview(workspaceDir, f)).digest('hex');
-                            lockDigestFiles.push(f);
-                            reviewPartial = true;
-                            if (!appendReviewChunk(`\n\n--- 文件: ${f}（SHA256 摘要，全文过长不送审） ---\n${digest}`)) break;
-                        } catch (e: any) {
-                            readFailed = true;
-                            readErrorMsg = `读取锁文件 ${f} 摘要失败: ${e.message}`;
-                            break;
-                        }
-                    }
-                }
-            } catch (readErr: any) {
-                readFailed = true;
-                readErrorMsg = `意外错误: ${readErr.message}`;
-            }
-
-            if (readFailed) {
-                await stateManager.update((s) => { s.status = 'NEED_HUMAN'; s.lastError = `审查前读取文件失败：${readErrorMsg}`; });
-                logError(context, `审查前读取文件失败，强制转人工：${readErrorMsg}`);
-                return finish(false, `审查前文件完整性校验失败，需人工介入：${readErrorMsg}`, round);
-            }
-
-            // 审计可追溯：审查阶段结束时把"因敏感被排除、未送模型审查"的文件清单写入状态。
-            const excludedForAudit = Array.from(reviewExcluded).sort();
-            await stateManager.update((s) => {
-                s.reviewExcluded = excludedForAudit.length > 0 ? excludedForAudit : null;
-            });
-
-            // 零送审 fail-closed：全部文件被敏感排除时不放行 success:true（该逃生门不覆盖此路径）。
-            if (iteratedKeys.length === 0 && reviewExcluded.size > 0) {
-                const message = `本次无任何文件送模型审查，全部需人工确认（${excludedForAudit.length} 个敏感文件被排除：`
-                    + `${excludedForAudit.slice(0, 20).join(', ')}${excludedForAudit.length > 20 ? ' …' : ''}）。已拒绝 success:true。`;
-                await stateManager.update((s) => { s.status = 'NEED_HUMAN'; s.lastError = message; });
-                logError(context, message);
-                return finish(false, message, round);
-            }
-
-            const reviewOutcome = await safeChat(
-                context, 'reviewer-agent', REVIEWER_PROMPT,
-                `任务需求如下：\n${taskPrompt}\n\n本次工作区的所有代码文件如下：\n${actualCodes}`,
-                chatTimeoutForChars(actualCodes.length + taskPrompt.length, options), options.chatMaxAttempts);
-
-            if (!reviewOutcome.ok) {
-                if (reviewOutcome.aborted) throw abortError();
-                logError(context, '审查接口异常，打回重写。');
-                feedback = `[系统警告] 上一轮审查接口异常，请按输出协议 v2 输出本轮变更。`;
-                continue;
-            }
-
-            const reviewResult = reviewOutcome.text;
-            await stateManager.update((s) => { s.reviewResult = reviewResult; });
-
-            const parsedVerdict = parseReviewVerdict(reviewResult);
-            if (parsedVerdict === null) {
-                logError(context, '审查输出不是合法裁决 JSON，按 REJECTED 处理，打回重写。');
-                feedback = `[系统警告] 审查者输出格式非法，必须为 JSON {"verdict":"PASS"|"REJECTED"}，请修复后重新提交。`;
-                continue;
-            }
-
-            if (parsedVerdict.verdict === 'REJECTED') {
-                logError(context, '审查未通过（REJECTED），打回重写。');
-                feedback = `[上一轮审查未通过（REJECTED），请修复]\n问题清单：${JSON.stringify(parsedVerdict.reasons)}\n（审查者原始输出：${reviewResult}）`;
-                continue;
-            }
-
-            if (SUSPICIOUS_RE.test(reviewResult)) {
-                await stateManager.update((s) => { s.status = 'NEED_HUMAN'; });
-                logError(context, '审查 verdict 为 PASS，但包含可疑字样，转人工闸门。');
-                return finish(false, '审查结果存在可疑信号（PASS 但含 REJECTED/BYPASS 字样），需人工确认', round);
-            }
-
-            // 截断 / 摘要送审的 fail-closed 闸门——默认配置下任何"审查不完整"都禁止 PASS。
-            const reviewIncomplete = reviewTruncated || reviewPartial;
-            const escapedIncomplete = reviewIncomplete && options.allowTruncatedReview === true;
-            if (reviewIncomplete && !escapedIncomplete) {
-                const detail = describeReviewIncompleteness();
-                const message = `审查不完整，拒绝 success:true（默认 fail-closed）：\n${detail}\n`
-                    + '放行必须显式设置 config.allowTruncatedReview: true（降低安全保证）；'
-                    + '或缩小工作区 / 提高 reviewInputMaxChars、reviewFileMaxChars 后重试。';
-                await stateManager.update((s) => { s.status = 'NEED_HUMAN'; s.lastError = message; });
-                logError(context, message);
-                return finish(false, message, round);
-            }
-
-            // 最终三边界断言：审查覆盖 ∪ 敏感排除 = postDigest；finalFiles 保留完整清单；
-            // 审查结束再枚举必须与 postDigest（及受保护目录指纹）一致。任一不等 → success:false。
-            let recheckDigest: Map<string, string>;
-            let recheckProtected: Map<string, string>;
-            try {
-                recheckDigest = await enumerateWorkspace(workspaceDir);
-                recheckProtected = await fingerprintProtectedDirs(workspaceDir);
-            } catch (e: any) {
-                const message = `最终一致性校验失败（审查期间工作区不可完整枚举），需人工介入：${e.message}`;
-                await stateManager.update((s) => { s.status = 'NEED_HUMAN'; s.lastError = message; });
-                logError(context, message);
-                return finish(false, message, round);
-            }
-            const boundaryProblems: string[] = [];
-            const sameKeySet = (keys: string[], expected: Map<string, string>): boolean =>
-                keys.length === expected.size && keys.every((key) => expected.has(key));
-            // 审查覆盖 = 实际遍历键集 ∪ 敏感排除集，必须完整覆盖对账清单。
-            const reviewedOrExcluded = new Set<string>([...iteratedKeys, ...reviewExcluded]);
-            if (!escapedIncomplete && reviewedOrExcluded.size !== postDigest.size) {
-                const missing = Array.from(postDigest.keys()).filter((key) => !reviewedOrExcluded.has(key));
-                boundaryProblems.push(`审查覆盖与对账清单不一致（已审 ${iteratedKeys.length} + 敏感排除 ${reviewExcluded.size} / 清单 ${postDigest.size}；`
-                    + '审查输入可能因字符上限被截断，不能视为完整审查）'
-                    + (missing.length > 0 ? `；未覆盖：${missing.slice(0, 10).join(', ')}${missing.length > 10 ? ' …' : ''}` : ''));
-            }
-            if (finalFiles === null || !sameKeySet(finalFiles, postDigest)) {
-                boundaryProblems.push('finalFiles 与 postDigest 不一致');
-            }
-            const reviewWindowDiff = diffDigest(postDigest, recheckDigest);
-            if (reviewWindowDiff.length > 0) {
-                boundaryProblems.push(`审查期间工作区文件发生变动：\n${formatDigestDiff(reviewWindowDiff)}`);
-            }
-            const reviewWindowProtected = diffDigest(postProtected, recheckProtected);
-            if (reviewWindowProtected.length > 0) {
-                boundaryProblems.push(`审查期间受保护目录顶层条目发生变动：\n${formatDigestDiff(reviewWindowProtected)}`);
-            }
-            if (boundaryProblems.length > 0) {
-                const message = `最终一致性断言失败（${boundaryProblems.length} 项），拒绝 success:true，需人工介入。\n`
-                    + boundaryProblems.join('\n');
-                await stateManager.update((s) => { s.status = 'NEED_HUMAN'; s.lastError = message; });
-                logError(context, message);
-                return finish(false, message, round);
-            }
-
-            // 逃生门（显式开启时才存在）：放行不完整审查，但 message/日志/files 必须持续标注。
-            if (escapedIncomplete && finalFiles !== null) {
-                const annotate = new Map<string, string>();
-                for (const label of truncatedFiles) {
-                    const file = label.split('（')[0];
-                    if (file && !annotate.has(file)) annotate.set(file, '审查输入被截断，未完整送审');
-                }
-                for (const file of unreviewedFiles) {
-                    if (file && !annotate.has(file)) annotate.set(file, '未送审（审查输入上限）');
-                }
-                for (const file of lockDigestFiles) {
-                    if (!annotate.has(file)) annotate.set(file, '仅摘要送审，未语义审查');
-                }
-                finalFiles = finalFiles.map((file) => (annotate.has(file) ? `${file}（${annotate.get(file)}）` : file));
-                logError(context, '[安全降级] allowTruncatedReview=true：本次审查不完整（截断/仅摘要），仍按配置放行 success:true；'
-                    + '该结果不构成完整审查保证，合入前必须人工确认未送审内容。');
-            }
-
-            await stateManager.update((s) => { s.status = 'NEED_HUMAN'; });
-            logSuccess(context, '全链路通过！进入人工闸门审核。');
-            // 交付清单行数汇总；敏感文件仍交付但未送审，用后缀标注（与截断/未送审区分）。
-            const deliveredFiles = finalFiles ?? Array.from(baseFiles.keys());
-            const totalLines = deliveredFiles.reduce((sum, rel) => {
-                const content = baseFiles.get(rel);
-                if (content !== undefined) return sum + content.split('\n').length;
-                // 地基文件等不在写手基线里的交付物：从磁盘读取（此时已通过 F3，内容即交付内容）。
-                try { return sum + fsSync.readFileSync(path.join(workspaceDir, rel), 'utf8').split('\n').length; }
-                catch { return sum; }
-            }, 0);
-            if (finalFiles !== null) {
-                finalFiles = finalFiles.map((rel) => (isSensitiveReviewFile(rel) ? `${rel}（敏感·未送审）` : rel));
-            }
-            const linesNote = `（交付 ${deliveredFiles.length} 个文件，合计 ${totalLines} 行）`;
-            const truncatedNote = escapedIncomplete
-                ? '（【安全降级】审查不完整：allowTruncatedReview=true 放行了截断/仅摘要送审；未送审项已标注在 files 中）'
-                : '';
-            const sensitiveNote = reviewExcluded.size > 0
-                ? `（敏感文件未送模型审查，请在合入前人工审阅：${Array.from(reviewExcluded).slice(0, 10).join(', ')}${reviewExcluded.size > 10 ? ' …' : ''}）`
-                : '';
-            const sandboxNote = sandboxPlan.kind === 'docker'
-                ? '（测试在一次性容器内执行：无网络、只读根文件系统、非 root、资源受限）'
-                : sandboxDisabledByConsent
-                    ? '（【安全降级】用户已确认关闭沙盒：测试以宿主用户全权限执行——写手产出的代码已在你的账号下运行）'
-                    : options.sandboxExplicit
-                        ? '（警告：测试以宿主用户全权限执行——写手产出的代码已在你的账号下运行）'
-                        : '（默认策略：测试以宿主用户权限执行，未做隔离）';
-            return finish(true, `代码已通过机器测试与审查，需人工确认合入${sandboxNote}${truncatedNote}${sensitiveNote}${linesNote}`, round);
+            res = await humanGateStep.run(ctx);
+            if (!res.success) return finish(false, res.message ?? '人工闸门失败', round);
+            return finish(true, res.message ?? '需人工确认合入', round);
         }
 
         await stateManager.update((s) => { s.status = 'NEED_HUMAN'; });
         logError(context, `达到最大轮次 (${options.maxRounds})，需人工介入。`);
         return finish(false, `达到最大轮次 (${options.maxRounds})，需人工介入`, options.maxRounds);
-
     } catch (fatal: any) {
         if (isAbortError(fatal)) {
             logError(context, '工作流被调用方取消。');
