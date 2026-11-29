@@ -675,7 +675,17 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
     const STATE_DIR = options.stateDir ?? path.join(os.tmpdir(), 'dacw-state');
     const stateManager = new StateManager(STATE_DIR, rawTaskId, workspaceDir, options.stateChecksumFn ?? undefined);
     const conversation: ConversationOps = NOOP_CONVERSATION;
-    const state = await stateManager.init(taskPrompt);
+    // 崩溃恢复：已存在的 running 态不重跑，标记 corruptionFlags 后由主干直接转 NEED_HUMAN。
+    const resumed = await stateManager.load();
+    let state: WorkflowState;
+    if (resumed) {
+        state = resumed;
+        if (state.phase === 'running') {
+            state.corruptionFlags = [...(state.corruptionFlags ?? []), 'crash_during_running'];
+        }
+    } else {
+        state = await stateManager.init(taskPrompt);
+    }
     const pipeline: PipelineState = {
         baseFiles: new Map<string, string>(),
         finalFiles: null,
