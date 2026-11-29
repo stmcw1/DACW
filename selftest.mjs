@@ -20,6 +20,8 @@ const secretScanStep = await import('./dist/steps/secret_scan.js');
 const humanGateStep = await import('./dist/steps/human_gate.js');
 const mergeStep = await import('./dist/steps/merge.js');
 const sandboxCheckStep = await import('./dist/steps/sandbox_check.js');
+const lockModule = await import('./dist/lock.js');
+const { TaskLock, LOCK_TTL_MS } = lockModule;
 
 const { redactSecretsInText } = secretsModule;
 
@@ -27,7 +29,7 @@ const {
     parseWriterDelta, parseReviewVerdict, mergeDelta, resolveEngineOptions, DEFAULT_ENGINE_OPTIONS,
     enumerateWorkspace, diffDigest, fingerprintProtectedDirs, isSensitiveReviewFile, scanWriterOutputForSecrets,
     captureRollbackPoint, rollbackTask,
-    mergeAndRebuild, convertToWorkflowState, nextStateFor, assertStepResult, runStateMachine,
+    mergeAndRebuild, convertToWorkflowState, nextStateFor, assertStepResult, runStateMachine, emitTransition,
     IllegalStepOutputError, IllegalStepResultError, IllegalTransitionError,
 } = engine;
 const {
@@ -2576,6 +2578,119 @@ await ta('P4：崩溃恢复（phase=running 重启 → NEED_HUMAN，不执行 St
         const loaded = await manager.load();
         assert.equal(loaded.currentState, 'NEED_HUMAN');
         assert.equal(loaded.phase, 'terminal');
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+// ===== P5：旁路事件 + 跨进程锁 =====
+
+const p5Exists = async (target) => { try { await fs.access(target); return true; } catch { return false; } };
+const p5Run = async (tag, { verdict = 'PASS', writerFails = false, listeners = undefined } = {}) => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), `dacw-p5-${tag}-`));
+    const ws = path.join(base, 'ws');
+    const stateDir = path.join(base, 'state');
+    await fs.mkdir(ws, { recursive: true });
+    const originalRun = Runner.prototype.run;
+    Runner.prototype.run = async () => ({ success: true, output: 'ok', timedOut: false });
+    try {
+        const execute = engine.apply({
+            chat: async (agentId) => {
+                if (writerFails) throw new Error('writer boom');
+                if (agentId === 'writer-agent') {
+                    return JSON.stringify({ changed: [{ file: 'main.js', code: 'console.log(1);' }], deleted: [] });
+                }
+                return JSON.stringify({ verdict, reasons: verdict === 'PASS' ? [] : ['no'] });
+            },
+            log: () => { },
+        }, { maxRounds: 1, stateDir, transitionListeners: listeners });
+        const result = await execute(tag, ws, 'task');
+        return { base, ws, stateDir, taskId: tag, result };
+    } finally {
+        Runner.prototype.run = originalRun;
+    }
+};
+
+await ta('P5：旁路事件 listener 抛错不中断主干', async () => {
+    const seen = [];
+    let afterThrow = 0;
+    const ctx = await p5Run('events', {
+        listeners: [
+            (event) => { seen.push(event); throw new Error('listener boom'); },
+            () => { afterThrow += 1; },
+        ],
+    });
+    try {
+        assert.equal(ctx.result.success, true, ctx.result.message);
+        assert.ok(seen.length > 0);
+        assert.equal(afterThrow, seen.length, '抛错 listener 之后的订阅者仍应收到事件');
+        for (const event of seen) {
+            assert.ok(event.from && event.event && event.to, JSON.stringify(event));
+        }
+        let direct = 0;
+        emitTransition({ from: 'INIT', event: 'OK', to: 'SANDBOX_CHECK' }, [
+            () => { direct += 1; throw new Error('direct boom'); },
+            () => { direct += 1; },
+        ]);
+        assert.equal(direct, 2);
+    } finally {
+        await fs.rm(ctx.base, { recursive: true, force: true });
+    }
+});
+
+await ta('P5：并发锁冲突 fail-closed；释放后可重新获取', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p5-lock-'));
+    const stateDir = path.join(base, 'state');
+    try {
+        const first = new TaskLock(stateDir, 'p5-lock');
+        first.acquire();
+        const second = new TaskLock(stateDir, 'p5-lock');
+        assert.throws(() => second.acquire(), /并发冲突/);
+        first.release();
+        assert.equal(await p5Exists(first.path), false);
+        second.acquire();
+        second.release();
+        assert.equal(await p5Exists(second.path), false);
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P5：成功流程结束后锁文件已释放', async () => {
+    const ctx = await p5Run('release-success');
+    try {
+        assert.equal(ctx.result.success, true, ctx.result.message);
+        const lock = new TaskLock(ctx.stateDir, ctx.taskId);
+        assert.equal(await p5Exists(lock.path), false);
+    } finally {
+        await fs.rm(ctx.base, { recursive: true, force: true });
+    }
+});
+
+await ta('P5：异常流程结束后锁文件已释放', async () => {
+    const ctx = await p5Run('release-failure', { writerFails: true });
+    try {
+        assert.equal(ctx.result.success, false);
+        const lock = new TaskLock(ctx.stateDir, ctx.taskId);
+        assert.equal(await p5Exists(lock.path), false);
+    } finally {
+        await fs.rm(ctx.base, { recursive: true, force: true });
+    }
+});
+
+await ta('P5：过期锁可被覆盖（宿主异常退出兜底）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p5-stale-'));
+    const stateDir = path.join(base, 'state');
+    try {
+        const lock = new TaskLock(stateDir, 'p5-stale');
+        await fs.mkdir(path.dirname(lock.path), { recursive: true });
+        await fs.writeFile(lock.path, 'stale', 'utf8');
+        const old = new Date(Date.now() - LOCK_TTL_MS - 1_000);
+        await fs.utimes(lock.path, old, old);
+        lock.acquire();
+        assert.equal(await p5Exists(lock.path), true);
+        lock.release();
+        assert.equal(await p5Exists(lock.path), false);
     } finally {
         await fs.rm(base, { recursive: true, force: true });
     }
