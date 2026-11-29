@@ -48,7 +48,7 @@
 - [x] 子代理零工具：写手/审查者运行在 persona-only 零工具 preset。审查者为独立子代理会话，输出结构化 `{"verdict":"PASS"}` / `{"verdict":"REJECTED","reasons":[...]}`，engine 侧 `parseReviewVerdict` 解析；解析失败按 REJECTED 打回重写。
 - [x] 秘密管控：API key 不进上下文、不写进代码、不被命令输出回显。
 - [x] 敏感文件默认不进上下文（`.env`、凭证等）。
-- [x] 测试门禁：未通过测试不允许标记完成。**残余风险：工作区无任何项目标记文件时回退 `npm run test`，失败提示不直观；pytest/cargo/go 工具链需宿主预装，见 §4b。**
+- [x] 测试门禁：未通过测试不允许标记完成。**残余风险：无标记文件时按 `test_*.py` / `*_test.py` / `test.js` 推断；仍无法确定则 fail-closed 明确报错，不回退 `npm run test`（见 §4b）。pytest/cargo/go 工具链需宿主预装。**
 - [x] 人工合入底线：默认不自动合入主分支。
 - [x] 基础本地审计日志与模型路由可见。
 - [x] 回滚（人工触发）：git 工作区返回回滚指令（不执行 git 命令）；非 git 工作区从备份恢复。**workspace 模式需交互确认或 DACW_ROLLBACK_TOKEN。** **1.1.1 已修复地基文件回滚残留**（`captureRollbackPoint` 记录任务开始时根级地基文件快照 `foundationAtStart`，`rollbackTask` 三态清理；兼容旧 state）。
