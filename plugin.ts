@@ -345,7 +345,6 @@ export function formatModelLabel(provider: string, model: string, reasoningEffor
     return `${provider}/${model}${reasoningEffort ? `（reasoning=${reasoningEffort}）` : ''}`;
 }
 
-/** 继承模式展示标签：尽力带上 DSH 当前默认模型作参考。纯函数。 */
 export function formatInheritLabel(dshDefault: { provider?: string; model?: string } | null): string {
     if (dshDefault && typeof dshDefault.provider === 'string' && dshDefault.provider
         && typeof dshDefault.model === 'string' && dshDefault.model) {

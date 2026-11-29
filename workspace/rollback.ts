@@ -46,11 +46,10 @@ export async function captureRollbackPoint(
         }
     }
 
-    // 1.1.1：记录任务开始时根级地基文件快照（空工作区显式 []，与「键缺失」区分）。
+    // 记录任务开始时根级地基文件快照（空工作区显式 []，与「键缺失」区分）。
     // 回滚时据此清理任务期间新增的地基文件；快照读取失败 → 抛错（回滚点捕获失败 → 任务不启动）。
     const foundationAtStart = await listRootFoundationFiles(resolvedWorkspace);
 
-    // workspace 模式：整目录备份
     const backupKey = crypto.createHash('sha256')
         .update(String(rawTaskId) + '\n' + resolvedWorkspace)
         .digest('hex').slice(0, 8);

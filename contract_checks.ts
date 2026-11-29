@@ -1,7 +1,4 @@
-/**
- * 仅类型检查，不参与构建（v10 §3.3）。
- * @ts-expect-error 必须真实命中；未命中时 tsc 会报 unused directive，即验证失败。
- */
+/** 仅类型检查；@ts-expect-error 未命中时 tsc 报 unused directive 即失败。 */
 import type { OutputKey, PipelineState, StepOutput, StepResult } from './types';
 
 declare const pipelineState: PipelineState;

@@ -11,7 +11,7 @@ import * as os from 'os';
 import * as fs from 'fs/promises';
 import * as fsSync from 'fs';
 import * as crypto from 'crypto';
-import { Runner } from './core/runner';
+import { Runner, sniffTestCommand } from './core/runner';
 import { StateManager } from './core/state_manager';
 import type { StateChecksumFn, WorkflowState } from './core/state_manager';
 import type { PipelineState, ReasonCode, State, StepContext, StepHost, StepOutput, StepResult, TransitionEvent, TransitionListener } from './types';
@@ -275,7 +275,6 @@ async function safeChat(context: DSHContext, agentId: string, prompt: string, co
 }
 
 
-/** 差异摘要的展示上限：避免超大差异把结果消息撑爆（完整条数仍在 total 中报告）。 */
 function formatDigestDiff(diffs: string[], maxEntries = 20): string {
     const shown = diffs.slice(0, maxEntries).join('\n');
     return diffs.length > maxEntries ? `${shown}\n...（其余 ${diffs.length - maxEntries} 条差异已省略）` : shown;
@@ -330,26 +329,6 @@ const REVIEWER_PROMPT =
     '禁止输出任何其他判定性文字。PASS 仅表示你确认代码无安全、越权、边界问题，且完整实现了任务需求。';
 
 // 按项目标记文件嗅探测试命令（写手不控制命令）；无标记时回退 npm run test。
-function sniffTestCommand(workspaceDir: string): { command: string; args: string[] } {
-    const safeDir = path.resolve(workspaceDir);
-
-    if (fsSync.existsSync(path.join(safeDir, 'package.json'))) {
-        return { command: 'npm', args: ['run', 'test'] };
-    }
-    if (fsSync.existsSync(path.join(safeDir, 'requirements.txt')) ||
-        fsSync.existsSync(path.join(safeDir, 'pyproject.toml')) ||
-        fsSync.existsSync(path.join(safeDir, 'setup.py'))) {
-        return { command: 'pytest', args: ['-q'] };
-    }
-    if (fsSync.existsSync(path.join(safeDir, 'Cargo.toml'))) {
-        return { command: 'cargo', args: ['test', '--quiet'] };
-    }
-    if (fsSync.existsSync(path.join(safeDir, 'go.mod'))) {
-        return { command: 'go', args: ['test', './...'] };
-    }
-    return { command: 'npm', args: ['run', 'test'] };
-}
-
 interface WriterDelta {
     changed: { file: string; code: string }[];
     deleted: string[];
@@ -449,8 +428,7 @@ function chatTimeoutFor(baseFiles: Map<string, string>, options: EngineOptions):
     return chatTimeoutForChars(totalChars, options);
 }
 
-// ===== P3：迁移表 + 瘦主干 =====
-
+// 迁移表 + 瘦主干
 export class IllegalTransitionError extends Error {
     constructor(message: string) { super(message); this.name = 'IllegalTransitionError'; }
 }
@@ -607,7 +585,8 @@ function regulateNext(run: RunContext, from: State, result: StepResult, next: St
     if (next === 'NEED_HUMAN') {
         run.pipeline.success = result.success;
         if (from === 'HUMAN_GATE' && result.reasonCode === 'OK') {
-            run.pipeline.resultMessage = (result as any).message ?? null;
+            // v10 §3.2 妥协：StepResult.message 接管 resultMessage 的跨步传递
+        run.pipeline.resultMessage = (result as any).message ?? null;
         } else {
             run.pipeline.resultMessage = (result as any).message
                 ?? (result.reasonCode === 'ABORTED' ? '工作流被调用方取消，未完成任何自动合入' : null);
@@ -616,7 +595,6 @@ function regulateNext(run: RunContext, from: State, result: StepResult, next: St
     return next;
 }
 
-/** 主干循环：只负责「取 Step → 断言 → 合并 → 迁移 → 持久化」。 */
 export async function runStateMachine(run: RunContext): Promise<void> {
     try {
     while (run.state.currentState !== 'NEED_HUMAN') {

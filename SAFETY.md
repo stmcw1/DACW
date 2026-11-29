@@ -14,6 +14,16 @@ DACW 的执行顺序是「写手落盘 → 运行机测试 → 审查者审计 �
 - **子代理工具隔离不是代码执行的安全边界**。它只约束写手/审查者子代理能否调用宿主工具，不约束运行机执行的测试子进程。
 - 写手可以直接修改 `package.json` 的 `scripts` 字段（`test`/`pretest`/`posttest` 等），测试命令会执行其中的任意命令；测试代码本身也由写手产出。因此**不能把"审查者先看过"当作代码执行的安全保证**。
 
+## 2.0.0 engine 状态与并发边界
+
+- **状态机 / Step 流水线**：主流程由 10 个 Step + 迁移表驱动。`StepResult.success` 仅当 `HUMAN_GATE + OK` 为 true；其余迁移一律 false。`output` 中禁止写 `success` / `resultMessage`，跨步消息走 `StepResult.message`。
+- **state version 2**：`WorkflowState.version: 2`。`load()` 遇到 1.x state（version ≠ 2）直接报错，不迁移；旧任务无法回滚，必须用 2.0.0 重新运行。
+- **损坏与崩溃恢复**：`corruptionFlags` 非空、或启动时发现 `phase: 'running'` 的残留 state，直接转 `NEED_HUMAN`，不重跑任何 Step。
+- **持久化边界**：只持久化 `writtenFiles` 等恢复所需字段；`finalFiles` / `runner` / `sandboxPlan` / `rollbackPointCaptured` / `sandboxDisabledByConsent` / `resultMessage` / `success` 与 transient 快照字段不落盘。
+- **跨进程锁**：`stateDir/locks/{sanitizedTaskId}.lock`，`O_EXCL` 获取；冲突 fail-closed。锁 mtime 超过 10 分钟视为残留并允许覆盖；进程强杀/`unlink` 失败可能留下锁文件，期间同任务会 fail-closed。
+- **锁粒度限制**：锁路径只用 taskId；同一 `stateDir` 下不同工作区复用同名 taskId 会误判并发。
+- **旁路事件**：`emitTransition` 的订阅者异常被捕获并忽略，不参与 success / resultMessage 判定。
+
 ## 测试后对账（审查对象 === 最终交付物）
 
 测试命令执行的是写手产出的代码，它完全可以在测试期间改写工作区：新建文件、删除文件、篡改已生成文件的内容（例如在测试脚本里 `fs.writeFileSync('unreviewed.js', ...)`，或向交付文件追写代码）。如果审查只看"写手声明的基线清单"，这些测试期变更就会绕过审查进入最终交付。
@@ -60,13 +70,13 @@ docker 模式的容器约束：`--network none`（无网络）、只读根文件
 - 插件运行在 DSH Host 进程内，通过 `node:fs` 直接读写工作区与状态文件，不经过 DSH 会话的文件沙箱；实际文件权限等于运行 Harness 的系统账号权限。
 - 写手/审查者是真实的子代理会话（可在 profile 中查看）；显式配置模型时，任务描述与工作区代码会发送给所选模型提供方。
 - 工作区每轮被重置为非地基文件集，这是设计上的破坏性行为；`workspacePolicy: "allow"` 会跳过空目录/标记检查。
-- 状态文件默认落在 `os.tmpdir()/dacw-state`，包含任务描述、测试输出与审查文本，不自动清理、不做崩溃恢复。
+- 状态文件默认落在 `os.tmpdir()/dacw-state`，包含任务描述、测试输出与审查文本，不自动清理；启动时若发现 `phase: 'running'` 的残留 state 会直接转 `NEED_HUMAN`（不重跑）；1.x state 直接拒绝。
 - **审计证据的局限：** 本地日志可被本地用户修改，不构成防篡改证据；状态文件（含 `secretScanHits`、`reviewExcluded`、`rollback` 等审计字段）使用确定性 SHA-256 校验，防意外损坏，不防同账号本地用户重算。需要对抗性证据时，应导出并外部存证。
-- **并发限制：** 当前版本不支持多个任务并发操作同一工作区；`dacw_rollback` 应在任务终止后调用。同一工作区的任务在进程内串行执行（`workspaceLocks`），跨进程无文件锁保护。
+- **并发限制：** 同一工作区的任务在进程内串行执行（`workspaceLocks`），并增加了 `stateDir/locks/{taskId}.lock` 的 `O_EXCL` 跨进程锁；冲突时 fail-closed。锁 mtime 超过 10 分钟视为宿主机异常残留并允许覆盖。锁路径不含 workspace 哈希，同 `stateDir` 下不同工作区复用同名 `taskId` 会误判并发。
 - **回滚恢复范围：** 回滚恢复文件内容，不保证文件权限、时间戳、扩展属性（macOS xattr）与回滚点完全一致。需要精确恢复请使用 git（git 工作区 DACW 只提供指令，不执行）。
 - **回滚授权：** git 工作区回滚只生成指令、不修改文件。非 git 工作区回滚有破坏性，执行前需交互确认（DSH `userQuestions`）；宿主无交互能力时需设置 `DACW_ROLLBACK_TOKEN` 环境变量（非空即视为运维显式授权）。该机制防误触发，不构成对具备 shell 能力的主 Agent 的对抗性防线。
 - **回滚交互失败：** 宿主提供 `userQuestions` 但调用失败（如 UI 断开、超时）时，DACW 拒绝回滚而非降级到 `DACW_ROLLBACK_TOKEN`——交互能力存在但不可用视为宿主状态异常，优先 fail-closed。仅当宿主完全未提供 `userQuestions` 时，才使用 `DACW_ROLLBACK_TOKEN` 授权路径。
-- **进程中断：** 任务执行中被强杀（SIGKILL / 断电）时，状态文件因原子写不会损坏，但可能留下孤儿备份目录；下次同 `task_id` 运行时自动清理。
+- **进程中断：** 任务执行中被强杀（SIGKILL / 断电）时，状态文件因原子写不会损坏，但可能留下孤儿备份目录与锁文件；备份目录在下次同 `task_id` 运行时自动清理，锁文件由 10 分钟 TTL 兜底。
 - 子代理工具隔离依赖宿主的 `ctx.tools.restrict` 与 `agent/created` 事件；隔离失败或 preset 注册失败时默认拒绝运行。**无法确认隔离同样是失败**：provider 未返回有效 childId、子代理上下文缺少 `tools.schemas` 等验证能力时，调用被终止且不记为成功。唯一逃生门是显式设置 `enforceChildToolIsolation=false`（接受子代理可能继承宿主工具的风险）；`allowInheritedPresets` 仅在关闭隔离要求后才作为配套选项才有意义。
 - 被测试项目的依赖需人工预装，`node_modules` 被视为可信基座；测试进程可以读写它们，host 模式下尤其如此。
 - 审查者模型可能被工作区注入的指令劫持，格式合法的伪造 PASS 仍可能出现——**人工闸门是最终兜底**。
@@ -75,7 +85,7 @@ docker 模式的容器约束：`--network none`（无网络）、只读根文件
 
 - 仅安装来源可信、经过审查的 bundle；安装/升级会修改整个 DSH profile。
 - 默认配置下测试以宿主用户权限执行：请只在专用或一次性环境、最小权限账号下运行，并确认你信任写手输出与工作区内容。
-- 如需容器隔离，请安装 Docker 并设置 `sandbox.mode: "docker"`/`"auto"`（sandbox 分支）；docker 模式同样不是完美隔离。
+- 如需容器隔离，请安装 Docker 并设置 `sandbox.mode: "docker"`/`"auto"`；docker 模式同样不是完美隔离。
 - 使用专用空工作区，并备份可访问的文件。
 - 不要把敏感凭据或数据暴露给不可信的模型。
 - 在 NEED_HUMAN 人工终审完成前，不要合入产出。
