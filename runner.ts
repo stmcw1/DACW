@@ -1,8 +1,20 @@
 /**
- * 安全边界：Runner 默认 host 直执，不是容器级沙盒——命令白名单只防命令注入，不隔离
- * 写手产出的代码（其拥有与当前 Node 进程相同的文件/网络/进程权限）；docker 策略为
- * 可选一次性容器，blocked 策略一律 fail-closed 拒绝执行。写手模型不可信时应把整个
- * 进程置于 Docker / 虚拟机 / gVisor 等真正的沙盒中。
+ * ⚠️ 安全边界声明（极其重要）：
+ * 本运行机（Runner）不是容器级沙盒——除非执行策略解析为 docker（见 sandbox.ts）。
+ * 当前默认策略为 host（宿主直执）；docker 容器执行在 sandbox 分支开发。
+ *
+ *   - policy = 'host'（默认）：命令白名单仅用于防止命令注入（如防止写手传入
+ *     `npm rm -rf /`），不具备隔离不受信任代码的能力。测试脚本（如 `npm test`）
+ *     会执行写手生成的任意代码，这些代码拥有与当前 Node 进程相同的文件系统、
+ *     网络和进程权限。
+ *   - policy = 'docker'（可选，sandbox 分支）：测试在一次性容器内执行（无网络、只读
+ *     根文件系统、非 root、cap-drop ALL、no-new-privileges、内存/CPU/进程数上限），
+ *     工作区先复制到一次性暂存目录再挂载，宿主工作区本身不进入容器。
+ *   - policy = 'blocked'：拒绝执行测试（fail-closed），绝不静默回退到宿主执行。
+ *
+ * host 模式下如果写手模型不可信，必须将本进程置于 Docker、虚拟机或 gVisor 等真正的
+ * 沙盒中运行。审查者（无论模型还是人工）审计发生在测试执行之后，是侦探性控制，
+ * 不是执行前的安全屏障。
  */
 import { spawn, ChildProcess } from 'child_process';
 import * as path from 'path';
@@ -17,41 +29,9 @@ import {
     defaultImageForCommand,
     newContainerName,
     resolveDockerExecutable,
-} from '../infra/sandbox';
-import type { ExecutionPolicy } from '../infra/sandbox';
-import { redactSecretsInText } from '../infra/secrets';
-
-/** 按项目标记/文件特征选择测试命令；无法确定时 fail-closed，不回退 npm。 */
-export function sniffTestCommand(workspaceDir: string): { command: string; args: string[] } {
-    const safeDir = path.resolve(workspaceDir);
-    if (fsSync.existsSync(path.join(safeDir, 'package.json'))) {
-        return { command: 'npm', args: ['run', 'test'] };
-    }
-    if (fsSync.existsSync(path.join(safeDir, 'requirements.txt'))
-        || fsSync.existsSync(path.join(safeDir, 'pyproject.toml'))
-        || fsSync.existsSync(path.join(safeDir, 'setup.py'))) {
-        return { command: 'pytest', args: ['-q'] };
-    }
-    if (fsSync.existsSync(path.join(safeDir, 'Cargo.toml'))) {
-        return { command: 'cargo', args: ['test', '--quiet'] };
-    }
-    if (fsSync.existsSync(path.join(safeDir, 'go.mod'))) {
-        return { command: 'go', args: ['test', './...'] };
-    }
-    let names: string[] = [];
-    try {
-        names = fsSync.readdirSync(safeDir, { withFileTypes: true })
-            .filter((entry) => entry.isFile())
-            .map((entry) => entry.name);
-    } catch { names = []; }
-    if (names.some((name) => /^test_.*\.py$/.test(name) || /.*_test\.py$/.test(name))) {
-        return { command: 'pytest', args: ['-q'] };
-    }
-    if (names.includes('test.js')) {
-        return { command: 'node', args: ['test.js'] };
-    }
-    throw new Error('DACW 无法自动探测测试命令，且工作区无 package.json，请人工指定测试命令');
-}
+} from './sandbox';
+import type { ExecutionPolicy } from './sandbox';
+import { redactSecretsInText } from './secrets';
 
 export interface RunResult {
     success: boolean;
@@ -155,7 +135,10 @@ export class Runner {
         return Promise.resolve({ success: false, exitCode: null, output, timedOut: false, truncated: false });
     }
 
-    /** 执行入口：按解析好的策略分发；command 由 sniffTestCommand 决定（写手不控制），白名单作纵深防御。 */
+    /**
+     * 执行入口：按解析好的执行策略分发。
+     * `command` 永远由 sniffTestCommand 决定（写手不控制），白名单作为纵深防御保留。
+     */
     public run(command: string, args: string[], timeoutMs: number = 60000): Promise<RunResult> {
         if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
             timeoutMs = 60000;
@@ -176,6 +159,7 @@ export class Runner {
         return this.runHost(cmdBase, args, timeoutMs);
     }
 
+    /** 宿主直接执行（policy=host，无隔离）：保留全部历史防注入加固。 */
     private async runHost(cmdBase: string, args: string[], timeoutMs: number): Promise<RunResult> {
         const resolution = this.resolveCommandPath(cmdBase);
         if (!resolution.ok) {
@@ -302,7 +286,8 @@ export class Runner {
             const stderrDecoder = new StringDecoder('utf8');
             let lineOpen = false;
 
-            // 流式 appendLog 不做脱敏（密钥可能跨 chunk 边界）；统一在 finalize 对完整 output 脱敏。
+            // 注意：流式 appendLog 不做脱敏——密钥可能被 \n 或 chunk 边界切开，逐 chunk 正则匹配
+            // 不可靠；脱敏统一在 finalize 对拼装完成的完整 output 一次性执行（见 finalize）。
             const appendLog = (data: Buffer, decoder: StringDecoder, tag: string) => {
                 if (output.length >= this.HARD_LIMIT_CHARS) {
                     truncated = true;
@@ -371,7 +356,8 @@ export class Runner {
                 if (timedOut) {
                     finalOutput += `\n[执行超时 ${timeoutMs}ms，运行机已强杀进程树；exitCode=${exitCode ?? 'null'}, signal=${exitSignal ?? 'none'}]`;
                 }
-                // 落定前一次性脱敏（5 类凭据 → [REDACTED:<类别>]）；下游只接触脱敏文本。
+                // finalOutput 落定前对完整文本一次性脱敏（5 类凭据 → [REDACTED:<类别>]）。
+                // 下游（stateManager.testResult / feedback / 日志 / 结果 message）只接触脱敏文本。
                 finalOutput = redactSecretsInText(finalOutput);
                 resolve({
                     success: !timedOut && exitCode === 0,

@@ -1,6 +1,6 @@
 {
   "name": "@stmcw1/dacw",
-  "version": "2.0.0",
+  "version": "1.1.2",
   "description": "Defensive Agent Coding Workflow (DACW) as a DSH Host plugin: an AI writer proposes code, a deterministic runner tests it, a separate reviewer audits it, and a human gate decides the merge.",
   "keywords": [
     "dacw",
@@ -36,8 +36,6 @@
     "icon.png",
     "README.md",
     "README_EN.md",
-    "CHANGELOG.md",
-    "CHANGELOG_EN.md",
     "SAFETY.md",
     "SAFETY_EN.md",
     "LICENSE"
@@ -58,9 +56,5 @@
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
-  },
-  "devDependencies": {
-    "@types/node": "^26.6.11",
-    "typescript": "5.9.3"
   }
 }

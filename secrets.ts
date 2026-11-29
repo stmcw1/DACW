@@ -1,6 +1,10 @@
 /**
- * 秘密检测与脱敏：写手输出扫描（B 组）与运行机输出脱敏（C 组）共用同一套模式。
- * 属「已知五类」启发式，不构成保证；只对完整文本一次性脱敏（流式逐 chunk 会漏掉被切开的密钥）。
+ * 秘密检测与脱敏 —— B 组（写手输出不落盘）与 C 组（运行机输出脱敏）共用同一套模式，
+ * 避免两处复制后分叉。
+ *
+ * ⚠️ 这是「已知五类」启发式检测，不是穷尽式秘密管理；用于降低泄露面，不构成保证。
+ * ⚠️ 只做整文本一次性脱敏：流式逐 chunk 正则不可靠（密钥可能被 \n 或 chunk 边界切开），
+ *    因此 runner.appendLog 不脱敏，finalize 对拼装完成的完整 output 统一脱敏。
  */
 
 export interface SecretPattern {
@@ -19,11 +23,15 @@ export const SECRET_PATTERNS: SecretPattern[] = [
     { category: 'OpenAI Key', re: /sk-[A-Za-z0-9]{32,}/ },
 ];
 
+/** 结构性输入：只关心 `changed[].{file,code}`，便于 index.ts 与回归测试直接复用。 */
 export interface WriterDeltaLike {
     changed: { file: string; code: string }[];
 }
 
-/** 扫描写手输出：首个命中即返回 `{ file, category }`（不返回命中的原文）。 */
+/**
+ * 扫描写手输出：首个命中即返回 `{ file, category }`。
+ * 纯函数；只返回文件名与人类可读类别名，**不返回命中的原文**（避免二次泄露）。
+ */
 export function scanWriterOutputForSecrets(delta: WriterDeltaLike): { file: string; category: string } | null {
     for (const item of delta.changed) {
         for (const pattern of SECRET_PATTERNS) {
@@ -33,7 +41,10 @@ export function scanWriterOutputForSecrets(delta: WriterDeltaLike): { file: stri
     return null;
 }
 
-/** 把整段文本中的凭据替换为 `[REDACTED:<类别>]`；不修改入参。 */
+/**
+ * 把整段文本中的凭据替换为 `[REDACTED:<类别>]`（保留结构可读性），用于测试运行机输出。
+ * 返回新字符串；不修改入参。
+ */
 export function redactSecretsInText(text: string): string {
     if (!text) return text;
     let redacted = text;
