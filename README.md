@@ -15,7 +15,7 @@
 
 让 AI 写代码，让机器验代码，让人做最终裁决。
 
-简体中文 | [English](README_EN.md) | [安全声明](SAFETY.md)
+简体中文 | [English](README_EN.md) | [安全声明](SAFETY.md) | [变更日志](CHANGELOG.md)
 
 </div>
 
@@ -41,22 +41,23 @@ DACW 是 **DSH Host 插件**：写手子代理按增量协议产出代码 → �
 - **秘密管控三层**：敏感文件不送模型审查，写手输出凭据扫描（命中即拒绝该轮），运行机输出脱敏（`[REDACTED:<类别>]`）。
 - **可配置模型**：写手/审查者独立配置，支持继承父会话/显式 `provider/model`/本地模型。
 - **回滚（人工触发）**：任务开始前捕获回滚点；`dacw_rollback` 需 `confirm: true` + 人工确认（无交互宿主需 `DACW_ROLLBACK_TOKEN`）。
+- **2.0.0 状态机**：10 个 Step + 迁移表驱动；`success` 仅 `HUMAN_GATE + OK`；`corruptionFlags`/崩溃恢复直接转 `NEED_HUMAN`；跨进程 `O_EXCL` 锁 + 10 分钟 TTL；旁路事件不干扰主干，变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 > **信任边界**：DACW 会执行模型生成的代码。测试在审查之前运行，审查是侦探性控制；子代理工具隔离不是代码执行的安全边界。详见 [SAFETY.md](SAFETY.md)。
 
 ## 安装
 
-**前置要求**：DSH ≥ 0.2.2-rc.2（实测版本）。0.2.2-rc.1 为旧的嵌套 `request` 子代理结构，0.2.2-rc.2 起引入扁平化契约（DACW 1.1.2 起适配）。宿主需提供 `ctx.subagents`、`agentPresets`、`tools` 服务；依赖 DSH 官方 `dsh-persona`、`dsh-subagent-spawn-in-process`，不依赖第三方插件。
+**前置要求**：DSH ≥ 0.2.2-rc.5（实测版本）。0.2.2-rc.1 为旧的嵌套 `request` 子代理结构，0.2.2-rc.2 起引入扁平化契约（DACW 1.1.2 起适配）。宿主需提供 `ctx.subagents`、`agentPresets`、`tools` 服务；依赖 DSH 官方 `dsh-persona`、`dsh-subagent-spawn-in-process`，不依赖第三方插件。
 
 激活时探测宿主能力，缺失即报「宿主不兼容」并拒绝激活；sandbox 与子代理隔离必须可验证，无法确认的路径一律 fail-closed。构建需要 Node ≥ 24.9；被测试项目的依赖需人工预装。
 
 ```bash
 node build.mjs                              # 构建 dist/（Node 内置类型擦除，无需 typescript）
-node selftest.mjs                           # 135 项回归自测
+node selftest.mjs                           # 189 项回归自测
 npm pack --pack-destination ../dacw-pack    # 生成安装产物
 ```
 
-在 DSH 插件管理器中执行 `install_bundle`，target 填 tarball 的绝对路径并加 `file:` 前缀（例如 `file:/absolute/path/to/stmcw1-dacw-1.1.2.tgz`）。安装后向 profile 插入 Host 行 `dacw`（bundle 包名 `@stmcw1/dacw`）。**不要用目录路径安装**——会绕过 `files` 白名单，把源码、测试与构建脚本一并装进 profile。
+在 DSH 插件管理器中执行 `install_bundle`，target 填 tarball 的绝对路径并加 `file:` 前缀（例如 `file:/absolute/path/to/stmcw1-dacw-2.0.0.tgz`）。安装后向 profile 插入 Host 行 `dacw`（bundle 包名 `@stmcw1/dacw`）。**不要用目录路径安装**——会绕过 `files` 白名单，把源码、测试与构建脚本一并装进 profile。
 
 升级：改代码 → `node build.mjs` → `npm pack` → `remove_bundle` → `install_bundle` 同一 tarball → 重启 Harness。
 
@@ -150,11 +151,11 @@ node build.mjs        # dist/ 用 Node 内置类型擦除生成，不依赖 type
 node selftest.mjs     # 提交前请执行 build + selftest
 ```
 
-项目结构：`plugin.ts`（Host 半边）、`index.ts`（协调器）、`runner.ts`（运行机）、`sandbox.ts`（沙箱策略）、`secrets.ts`（秘密检测/脱敏）、`state_manager.ts`（状态）。图示见 [docs/dacw-workflow.html](docs/dacw-workflow.html)。完整配置默认值见 `plugin.ts` 的 `DEFAULT_PLUGIN_CONFIG` 与 `sandbox.ts` 的 `DEFAULT_SANDBOX_CONFIG`（`cordis.patch.yml` 可逐项覆盖）。实验性项目，接口与行为可能变化。
+项目结构：`plugin.ts`（Host 半边）、`index.ts`（协调器）、`core/`（状态/锁/运行机）、`workspace/`（文件系统/回滚/标记）、`infra/`（沙箱/秘密检测）、`steps/`（10 个 Step + shared）。图示见 [docs/dacw-workflow.html](docs/dacw-workflow.html)，完整配置默认值见 `plugin.ts` 的 `DEFAULT_PLUGIN_CONFIG` 与 `infra/sandbox.ts` 的 `DEFAULT_SANDBOX_CONFIG`（`cordis.patch.yml` 可逐项覆盖），完整变更与架构要点见 [CHANGELOG.md](CHANGELOG.md)；实验性项目，接口与行为可能变化。
 
 ## 状态
 
-实验性开发者预览（当前发布版本 `v1.1.2`，bundle `@stmcw1/dacw`）：构建冒烟与 135 项回归自测通过；`v1.1.2` 适配 DSH 0.2.2-rc.5 子代理扁平化契约（修复写手子代理启动失败），`v1.1.1` 修复回滚后地基文件残留（兼容 1.1.0 旧 state）。默认执行隔离关闭（`host`）。已知限制见 [ROADMAP.md](ROADMAP.md)「4b」。`2.0.0`（engine 重构）在计划中。
+实验性开发者预览（当前发布版本 `v2.0.0`，bundle `@stmcw1/dacw`）：构建冒烟与 189 项回归自测通过；`v2.0.0` 为 engine 重构（Step 流水线 + 迁移表状态机），不兼容 1.x state 文件，旧任务无法回滚，需使用 2.0.0 重新运行；`v1.1.2` 适配 DSH 0.2.2-rc.5 子代理扁平化契约。默认执行隔离关闭（`host`）。已知限制见 [ROADMAP.md](ROADMAP.md)「4b」。
 
 ## 许可证
 

@@ -1,38 +1,22 @@
 /**
  * DACW —— DSH Host 插件半边（另一半是 index.ts 的确定性协调器）。
- *
- * 本文件把 DACW 接到真实宿主能力上：
- *   1. 注册模型可调用的 `dacw_run` 工具（默认名，可由配置改）；
- *   2. 注册两个「纯 LLM」子代理 preset（dacw-writer / dacw-reviewer，persona-only）；
- *   3. 在 `agent/created` 上对 DACW 子代理执行【运行时工具隔离】：把宿主全局工具从子代理
- *      作用域里全部 deny 掉，并在子代理启动后校验隔离确实生效，未生效则拒绝运行——写手
- *      因此没有执行通道、审查者无法调用任何工具；
- *   4. 把协调器的 `chat(agentId, prompt, context)` 接到 `ctx.subagents.startActivation`
- *      （delivery: 'caller'，不向父会话注入完成通知），返回子代理最终文本。
- *
- * 不变量（与 SAFETY.md 对应）：
- *   - 工具隔离必须真实生效（见上）；preset 不可用或隔离失败时默认 fail-closed 拒绝运行。
- *     「无法确认隔离」同样是失败：provider 未返回有效 childId（无法确认隔离生效）、或子代理
- *     上下文缺少 tools.schemas（缺少验证能力）——一律先回收子代理再抛错，绝不记为成功；
- *     enforceChildToolIsolation=false 是唯一逃生门（用户显式接受风险），allowInheritedPresets
- *     仅用于允许继承父会话 preset，不改变隔离要求；
- *   - 工作区必须是空目录或带【本插件写入的合法】.dacw-workspace 标记目录，否则拒绝运行，
- *     防止误删用户文件；
- *   - 所有失败都抛错，不静默成功。
+ * 负责工具注册、persona-only 子代理 preset、运行时工具隔离校验、子代理 chat 接入。
+ * 不变量：隔离必须真实生效；工作区必须是空目录或带合法标记；失败一律抛错（与 SAFETY.md 对应）。
  */
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
-import { apply as createEngine, isValidWorkspaceMarker, resolveEngineOptions, rollbackTask } from './index';
-import type { RollbackExecutionInfo } from './index';
-import { DEFAULT_SANDBOX_CONFIG, normalizeSandboxConfig, parseSandboxConsentAnswer } from './sandbox';
-import type { SandboxConfig, SandboxConsentRequest, SandboxConsentResult } from './sandbox';
+import { apply as createEngine, resolveEngineOptions } from './index';
+import { rollbackTask } from './workspace/rollback';
+import type { RollbackExecutionInfo } from './workspace/rollback';
+import { isValidWorkspaceMarker, WORKSPACE_MARKER_MANAGED_BY } from './workspace/marker';
+import { DEFAULT_SANDBOX_CONFIG, normalizeSandboxConfig, parseSandboxConsentAnswer } from './infra/sandbox';
+import type { SandboxConfig, SandboxConsentRequest, SandboxConsentResult } from './infra/sandbox';
 
 const PLUGIN_VERSION = '1.1.2';
 const WRITER_PRESET_ID = 'dacw-writer';
 const REVIEWER_PRESET_ID = 'dacw-reviewer';
 const WORKSPACE_MARKER = '.dacw-workspace';
-const WORKSPACE_MARKER_MANAGED_BY = '@stmcw1/dacw';
 const WORKSPACE_MARKER_CONTENT =
     `{"managedBy":"${WORKSPACE_MARKER_MANAGED_BY}","version":"${PLUGIN_VERSION}",` +
     `"note":"DACW resets non-foundation files in this directory every round. Remove this marker to revoke that."}\n`;
@@ -52,14 +36,10 @@ const REVIEWER_PERSONA =
     '{"verdict":"PASS"} 或 {"verdict":"REJECTED","reasons":["问题1","问题2"]}。' +
     '禁止输出任何其他判定性文字。';
 
-/**
- * Cordis 插件级服务注入：`tools` 是注册 dacw_run 的必需服务；其余宿主服务
- * （subagents / agentPresets / workingDirectory）通过 ctx.get() 探测式获取，
- * 缺失时降级而不是让整个插件无法激活。
- */
+/** Cordis 服务注入：`tools` 为注册工具必需；其余宿主服务经 ctx.get() 探测，缺失时降级。 */
 export const inject = ['tools'];
 
-/** 写手/审查者模型配置取值：null/"inherit" 继承父会话；"provider/model"；纯 "model"（按 DSH 已配置模型目录解析 provider）；或对象形式。 */
+/** 写手/审查者模型配置：null/"inherit"、"provider/model"、"model" 或对象形式。 */
 export interface ModelSpec {
     provider?: string;
     model?: string;
@@ -85,7 +65,7 @@ export interface PluginConfig {
     manifestMaxEntries: number;
     allowInheritedPresets: boolean;
     enforceChildToolIsolation: boolean;
-    /** 测试执行策略：默认 host（宿主直执，无隔离）；容器模式为可选配置（sandbox 分支）。 */
+    /** 测试执行策略：默认 host（无隔离）；容器模式为可选配置。 */
     sandbox: SandboxConfig;
     /** G3 逃生门（默认 false）：允许截断/仅摘要的审查放行 success:true（降低安全保证）。 */
     allowTruncatedReview: boolean;
@@ -159,14 +139,11 @@ function normalizeModelConfig(value: unknown, warnings: string[], field: string)
     };
 }
 
-/**
- * 合并并校验插件配置；非法字段回退默认值并记录警告（不抛错，避免一个错字导致插件无法激活）。
- * 纯函数，供回归自测。
- */
+/** 合并并校验插件配置：非法字段回退默认值并告警（不抛错）；纯函数。 */
 export function normalizePluginConfig(raw: unknown): { config: PluginConfig; warnings: string[]; sandboxExplicit: boolean } {
     const warnings: string[] = [];
     const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
-    // 只有用户显式写了 sandbox.mode === 'host' 才算"显式选择宿主执行"；默认值（auto，沙盒开启）不告警。
+    // 只有显式写了 sandbox.mode === 'host' 才算「显式选择宿主执行」并告警。
     const rawSandbox = input.sandbox;
     const sandboxExplicit = !!rawSandbox && typeof rawSandbox === 'object' && !Array.isArray(rawSandbox)
         && (rawSandbox as Record<string, unknown>).mode === 'host';
@@ -259,15 +236,7 @@ export interface ActivationInput {
     model: { provider: string; model: string; reasoningEffort?: string } | null;
 }
 
-/**
- * 构造 `ctx.subagents.startActivation()` 参数（纯函数，供回归自测）。
- *
- * DSH 0.2.2-rc.5 的 `SubagentActivationSpec` 已移除嵌套 `request` 字段（升级指南
- * v0.2.1-rc.2「Subagent activation options」）：`prompt`/`parent`/`cwd`/`agentPreset`/
- * `agentOptions` 等任务选项必须直接放在 spec 顶层。先展开任务字段，再写
- * provider/label/signal/delivery，保证激活字段覆盖任何同名任务字段。
- * delivery='caller'：结果作为 promise 返回值交付，不向父会话写完成通知。
- */
+/** 构造 startActivation 参数（纯函数）：DSH rc5 要求任务字段平铺、无嵌套 request；delivery='caller'。 */
 export function buildActivationSpec(input: ActivationInput) {
     const { config, role, text } = input;
     const task: Record<string, unknown> = {
@@ -333,8 +302,6 @@ function makeLogger(ctx: any) {
     };
 }
 
-// ================= 模型配置解析（读取 DSH 已配置模型） =================
-
 export interface ResolvedRoleModel {
     /** 传给子代理的 agentOptions；null 表示继承父会话路由（不覆盖）。 */
     agentOptions: { provider: string; model: string; reasoningEffort?: string } | null;
@@ -374,12 +341,10 @@ export function parseModelSpec(spec: ModelConfigValue): ParsedModelSpec {
     };
 }
 
-/** 展示标签（纯函数）。 */
 export function formatModelLabel(provider: string, model: string, reasoningEffort?: string): string {
     return `${provider}/${model}${reasoningEffort ? `（reasoning=${reasoningEffort}）` : ''}`;
 }
 
-/** 继承模式展示标签：尽力带上 DSH 当前默认模型作参考。纯函数。 */
 export function formatInheritLabel(dshDefault: { provider?: string; model?: string } | null): string {
     if (dshDefault && typeof dshDefault.provider === 'string' && dshDefault.provider
         && typeof dshDefault.model === 'string' && dshDefault.model) {
@@ -393,10 +358,7 @@ export interface ModelCatalogueEntry {
     models: Array<{ id: string; name?: string }>;
 }
 
-/**
- * 按模型名在 DSH 已配置模型目录中找唯一 provider（纯函数）。
- * 先精确匹配模型 id，再匹配显示名；0 个或多个匹配都返回带候选的错误说明。
- */
+/** 按模型 id/显示名在目录中匹配唯一 provider（纯函数）；0 或多个匹配返回错误说明。 */
 export function matchModelInCatalogue(
     modelId: string,
     catalogue: ModelCatalogueEntry[],
@@ -501,12 +463,7 @@ export function readDshDefaultModel(ctx: any): { provider?: string; model?: stri
     }
 }
 
-/**
- * 解析实际生效的写手/审查者模型：
- *   - 未配置/inherit → 不覆盖子代理路由（继承父会话），日志带 DSH 默认模型作参考；
- *   - 显式 provider/model → 校验 provider 在 DSH 已注册路由中（llm 可用时），作为 agentOptions 传递；
- *   - 只给模型名 → 读取 DSH 已配置模型目录解析唯一 provider，失败即 fail-closed 报错。
- */
+/** 解析实际生效模型：inherit 不覆盖；显式路由校验；纯模型名查目录；失败 fail-closed。 */
 async function resolveRoleModel(
     ctx: any,
     spec: ModelConfigValue,
@@ -562,25 +519,15 @@ async function resolveRoleModel(
 /** 子代理隔离状态：apply 创建，工具执行时校验。 */
 interface IsolationState {
     enabled: boolean;
-    /** 已成功应用工具隔离的子代理会话 id。 */
     restricted: Set<string>;
     /** childId -> restrict 返回的 disposer（防泄漏，agent/disposed 时释放）。 */
     disposers: Map<string, () => void>;
-    /** 成功隔离次数 / 失败次数。 */
     applied: number;
     failures: number;
     lastError: string;
 }
 
-/**
- * 把宿主全局工具从 DACW 子代理作用域中全部剥除，并在隔离后校验子代理作用域确实看不到工具。
- * 失败时【抛错】：agent/created 是 serial 监听器，抛错会让本次子代理创建失败（不发布），
- * 避免"已发布但还带着继承工具"的时间窗。
- *
- * fail-closed：只有「restrict 成功应用」+「tools.schemas(agent) 返回空数组」两个条件
- * 同时满足才记为成功；验证能力缺失（缺 tools.schemas / 返回非数组 / 调用抛错）一律 fail，
- * 绝不"无法验证但记成功"。enforceChildToolIsolation=false 是唯一逃生门（见 apply()）。
- */
+/** 剥除子代理全部宿主工具并校验看不到工具；无法验证即 fail（抛错会阻止子代理创建）。 */
 export function restrictChildTools(ctx: any, agent: any, isolation: IsolationState, logger: ReturnType<typeof makeLogger>): void {
     const fail = (reason: string): never => {
         isolation.failures += 1;
@@ -628,7 +575,6 @@ export function restrictChildTools(ctx: any, agent: any, isolation: IsolationSta
             fail(`ctx.tools.restrict 执行失败：${errorMessage(error)}`);
         }
     }
-    // 生效校验：必须同时满足「restrict 成功应用」+「schemas(agent) 返回空数组」才记为成功。
     if (!restrictApplied) failUnverified('restrict 未成功应用');
     if (typeof agent.ctx.tools.schemas !== 'function') {
         failUnverified('子代理上下文缺少 tools.schemas，无法验证隔离生效');
@@ -687,10 +633,8 @@ export async function runSubagentChat(options: {
         try { if (activation && typeof activation.dispose === 'function') await activation.dispose(); } catch { /* 尽力清理 */ }
     };
 
-    // fail-closed：要求隔离生效的子代理，在启动后必须确认工具已被剥离。
-    // enforce=true 时任何「无法确认隔离」的路径都必须终止——
-    //   preset 不可用（无法确认运行在零工具 preset 上）、provider 未返回 childId、隔离未生效。
-    // 唯一逃生门是显式 enforceChildToolIsolation=false（allowInheritedPresets 不再单独构成旁路）。
+    // fail-closed：enforce=true 时，preset 不可用 / provider 无 childId / 隔离未生效都必须终止；
+    // 唯一逃生门是显式 enforceChildToolIsolation=false。
     if (config.enforceChildToolIsolation) {
         if (!presets.ready) {
             await disposeActivation();
@@ -752,11 +696,9 @@ export async function runSubagentChat(options: {
     }
 }
 
-// ================= 工作区准备与安全闸门 =================
 const PROTECTED_WORKSPACE_ENTRIES = new Set([WORKSPACE_MARKER, 'node_modules', '.git']);
 
-// 标记校验的唯一事实来源在 index.ts（rollbackTask 也要用，避免 plugin↔index 循环依赖）；
-// 这里 re-export 以保持既有调用方（含回归自测）的导入路径不变。
+// 标记校验唯一事实源在 marker.ts；此处 re-export 保持既有导入路径不变。
 export { isValidWorkspaceMarker };
 
 /** child 是否等于 parent 或位于其内部（路径均已解析；Windows 大小写不敏感由 path.relative 处理）。 */
@@ -771,7 +713,6 @@ function forbiddenDirectoryReason(directory: string): string | null {
     if (directory === parsed.root) return '文件系统根目录';
     const home = os.homedir();
     if (home && (isSameOrInside(directory, home) || isSameOrInside(home, directory))) {
-        // directory 是 home 或 home 的祖先（前者会被本分支再次命中）
         if (directory === home) return '用户主目录';
         if (isSameOrInside(directory, home)) return '用户主目录的祖先目录';
     }
@@ -784,10 +725,8 @@ function forbiddenDirectoryReason(directory: string): string | null {
 }
 
 /**
- * 解析并准备 DACW 工作区：
- *   - 拒绝文件系统根、用户主目录及其祖先、DSH_HOME/profile 目录及其祖先（safeCleanWorkspace 会清空非地基文件）；
- *   - guarded 策略要求「空目录（忽略 node_modules/.git）」或「带合法 .dacw-workspace 标记」；
- *   - 创建目录与标记文件；标记经过内容校验，避免凭文件名绕过。
+ * 解析并准备 DACW 工作区：拒绝根/主目录/DSH_HOME/profile 及其祖先；guarded 要求空目录或
+ * 带合法 .dacw-workspace 标记；标记经内容校验，防凭文件名绕过。
  */
 export async function prepareWorkspace(baseDir: string, requested: string, policy: 'guarded' | 'allow') {
     const lexical = path.resolve(baseDir, requested && requested.trim() ? requested : '.');
@@ -961,14 +900,7 @@ const TOOL_DESCRIPTION =
     '运行日志首行与结果 models 字段显示实际生效的写手/审查者模型。' +
     '结果含 task_id 与 rollback_available；需要撤销本次任务时用 dacw_rollback（人工触发，回滚后任务终止）。';
 
-// ================= 宿主兼容性探测（apply 开始时 fail-fast）=================
-/**
- * 探测插件实际依赖的宿主能力：**结构性 API** 缺失 → 抛错拒绝激活（不带病激活到工具调用时才炸）；
- * **provider 注册** 缺失 → 仅 warn（可能是 bundle 加载顺序问题，真正的缺失会在 dacw_run 调用时再次检查并拒绝）。
- * 探测路径与实际调用保持一致（见 runSubagentChat 与 agent/created 隔离逻辑）。
- * 注意：DSH 0.2.1-rc.5 的子代理激活入口是 `ctx.subagents.startActivation(spec)`；
- * provider（如 spawn）对象只有 name/capabilities/prepareContinuable，**没有** startActivation。
- */
+/** 结构性宿主 API 缺失即抛错拒绝激活；provider 注册缺失仅 warn（dacw_run 时会再检查）。 */
 function hostIncompatible(capability: string, detail?: string): Error {
     const reason = detail
         ? `（${detail}；DSH 版本可能低于 0.2.1-rc.5 或 API 已变更）`
@@ -988,10 +920,7 @@ function assertHostCompatibility(ctx: any, config: PluginConfig, logger: { warn:
     const getService = (name: string): any => {
         try { return ctx && typeof ctx.get === 'function' ? ctx.get(name) : undefined; } catch { return undefined; }
     };
-    // agentPresets 与 subagents 是「异步挂载」的服务：cordis 服务在 init 完成后才出现在 ctx 上，
-    // 且不同 bundle 层的挂载顺序不同。激活瞬间不可用 ≠ 宿主不支持：
-    //   - agentPresets：apply() 走 ctx.inject 等待服务；始终不出现时由 dacw_run 的 fail-closed 拒绝。
-    //   - subagents：dacw_run 调用时会再次检查（缺服务 / 缺 getProvider / 缺 startActivation 都 fail-closed）。
+    // agentPresets / subagents 是异步挂载服务：激活瞬间不可用 ≠ 宿主不支持，dacw_run 时会再检查并 fail-closed。
     const agentPresets = getService('agentPresets');
     if (!agentPresets || typeof agentPresets.register !== 'function') {
         logger.warn(
@@ -1019,9 +948,8 @@ export function apply(ctx: any, rawConfig?: unknown) {
     assertHostCompatibility(ctx, config, logger);
     for (const warning of warnings) logger.warn(`DACW: ${warning}`);
 
-    // 引擎配置在插件实例内解析一次：dacw_run（写入状态）与 dacw_rollback（读取状态）必须使用
-    // 同一个 stateChecksumFn，否则回滚验签必然失败。函数类型无法从 YAML 解析，插件路径恒为
-    // null（内置 SHA-256）；编程调用方可直接 apply() 透传自定义函数（要求同一实例内一致）。
+    // 引擎配置实例内解析一次：dacw_run 与 dacw_rollback 必须共用同一 stateChecksumFn，
+    // 否则回滚验签失败（YAML 无法传函数，插件路径恒为内置 SHA-256）。
     const resolvedEngineOptions = resolveEngineOptions({
         maxRounds: config.maxRounds,
         chatTimeoutBaseMs: config.chatTimeoutBaseMs,
@@ -1037,7 +965,6 @@ export function apply(ctx: any, rawConfig?: unknown) {
         secretScanEnabled: config.secretScanEnabled,
     });
 
-    // ---- 子代理 preset 注册（persona-only；工具隔离由 agent/created 监听器完成）----
     const presets: { ready: boolean; reason: string; disposers: Array<() => Promise<void> | void> } = {
         ready: false,
         reason: '尚未注册（等待 agentPresets 服务）',
@@ -1048,8 +975,7 @@ export function apply(ctx: any, rawConfig?: unknown) {
 
     const registerPresets = (service: any, ownerCtx: any) => {
         agentPresetsService = service;
-        // effect 必须挂在「拿到该服务的 ctx」上：经由 ctx.inject 得到的 child 才与 agentPresets
-        // 处于同一作用域，否则 dispose 时机与外层 ctx 错配。
+        // effect 必须挂在拿到该服务的 ctx 上，否则 dispose 时机与外层 ctx 错配。
         ownerCtx.effect(() => {
             let disposed = false;
             void (async () => {
@@ -1111,7 +1037,6 @@ export function apply(ctx: any, rawConfig?: unknown) {
         logger.warn('DACW: 宿主未提供 agentPresets 服务，无法注册写手/审查者 preset');
     }
 
-    // ---- 子代理工具隔离（agent/created / agent/disposed）----
     const isolation: IsolationState = {
         enabled: config.enforceChildToolIsolation,
         restricted: new Set(),
@@ -1151,7 +1076,6 @@ export function apply(ctx: any, rawConfig?: unknown) {
         }));
     }
 
-    // ---- 工具注册 ----
     const dacwChildren = new Set<string>();
     const isDacwChild = (agent: any): boolean => {
         if (!agent) return false;
@@ -1276,11 +1200,7 @@ export function apply(ctx: any, rawConfig?: unknown) {
                         roleModel: role === 'writer' ? roleModels.writer : roleModels.reviewer,
                     });
                 },
-                /**
-                 * 沙盒不可用来询问人类：「是否关闭沙盒」。
-                 * 通过 DSH 的 ctx.userQuestions seam 弹出确认；服务缺失时返回 unavailable，
-                 * 由引擎 fail-closed 停止（不崩溃、不静默降级）。
-                 */
+                /** 沙盒不可用时经 ctx.userQuestions 弹出「是否关闭沙盒」；服务缺失返回 unavailable，由引擎 fail-closed 停止。 */
                 async askUserQuestion(request: SandboxConsentRequest): Promise<SandboxConsentResult> {
                     const userQuestions: any = (() => { try { return ctx.get('userQuestions'); } catch { return undefined; } })();
                     if (!userQuestions || typeof userQuestions.ask !== 'function') {
@@ -1335,7 +1255,6 @@ export function apply(ctx: any, rawConfig?: unknown) {
         },
     };
 
-    // ---- 回滚工具（人工触发；git 模式只给提示，非 git 模式从备份恢复）----
     const rollbackToolDefinition = {
         name: 'dacw_rollback',
         description: ROLLBACK_TOOL_DESCRIPTION,
@@ -1375,7 +1294,7 @@ export function apply(ctx: any, rawConfig?: unknown) {
             if (!taskId) throw new Error('[DACW] 参数 task_id 必须是非空字符串');
             if (taskId.length > MAX_TASK_ID_CHARS) throw new Error(`[DACW] task_id 过长（${taskId.length} > ${MAX_TASK_ID_CHARS}）`);
 
-            // C3：高影响操作必须显式传 confirm: true；校验在 prepareWorkspace 之前（不触碰文件系统）。
+            // 高影响操作必须显式传 confirm: true；校验在 prepareWorkspace 之前（不触碰文件系统）。
             if (args.confirm !== true) {
                 throw new Error(
                     '[DACW] 回滚是高影响操作。请传 confirm: true 表示有意调用。\n'
@@ -1395,24 +1314,20 @@ export function apply(ctx: any, rawConfig?: unknown) {
             if (isDacwChild(agent)) throw new Error('[DACW] 禁止在 DACW 子代理内调用 dacw_rollback');
 
             const signal: AbortSignal | undefined = exec && exec.signal ? exec.signal : undefined;
-            // 每次调用时探测（与 dacw_run 的 askUserQuestion 一致）：避免 apply() 时服务
-            // 加载顺序晚于 DACW 导致永久降级到 token 路径。
+            // 每次调用时探测，避免 apply() 时服务晚到导致永久降级到 token 路径。
             const userQuestionsApi: { ask: (request: any) => Promise<any> } | null = (() => {
                 try {
                     const svc = typeof ctx.get === 'function' ? ctx.get('userQuestions') : undefined;
                     return svc && typeof svc.ask === 'function' ? svc : null;
                 } catch { return null; }
             })();
-            // 必须与 dacw_run 使用同一个 callerWorkingDirectory / prepareWorkspace / config.workspace 解析：
-            // StateManager 构造时 rawTaskId + workspaceDir 参与哈希，路径不一致就找不到状态文件。
+            // 与 dacw_run 使用同一工作区解析（状态文件名含 workspaceDir 哈希，路径不一致会找不到）。
             const baseDir = await callerWorkingDirectory(agent, signal);
             const requested = workspaceArg || config.workspace;
             const workspaceDir = await prepareWorkspace(baseDir, requested, config.workspacePolicy);
 
-            // 高影响操作授权：真正执行回滚前，必须获得人类明确确认。
-            //  - 有 userQuestions：交互确认（仅「确认回滚」放行；取消/结构缺失 → fail-closed）；
-            //  - 无 userQuestions（headless 宿主）：要求显式设置 DACW_ROLLBACK_TOKEN（非空）才放行，
-            //    否则拒绝执行（fail-closed）。两种路径都不会在未授权时改动工作区或写回滚审计。
+            // 高影响操作授权：有 userQuestions 走交互确认（仅「确认回滚」放行）；无交互能力时
+            // 必须显式设置 DACW_ROLLBACK_TOKEN，否则拒绝（两种路径未授权时都不改工作区/不写审计）。
             const onBeforeExecute = async (info: RollbackExecutionInfo): Promise<void> => {
                 if (userQuestionsApi) {
                     const confirmed = await askRollbackConfirmation(userQuestionsApi, exec, info);

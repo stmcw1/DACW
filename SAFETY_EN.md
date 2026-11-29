@@ -4,15 +4,26 @@
 
 ## Experimental status
 
-DACW is an experimental developer-preview plugin. It has not undergone a security audit and must not be used in production. It executes model-generated code and commands (npm / pytest / cargo / go etc.); wrong model output, defects, misconfiguration or malicious input may damage the host, leak data, or cause other unintended effects.
+DACW is an experimental developer-preview plugin. It has not undergone a security audit and must not be used in production. It executes model-generated code and commands (npm / pytest / cargo / go / node test.js etc.); wrong model output, defects, misconfiguration or malicious input may damage the host, leak data, or cause other unintended effects.
 
 ## Execution order and the limits of review (important)
 
-DACW runs: writer writes files → runner executes tests → reviewer audits → human gate.
+DACW runs (orchestrated by the 10-Step state machine in 2.0.0): writer emits a changeset → merge/rollback point → pre-test snapshot → runner executes tests → reconciliation → reviewer audit → human gate.
 
 - **Tests execute before any review.** By the time the reviewer (model or human) sees the code, it has already run once. Review is a *detective* control (it detects problems that already happened), **not a preventive control** (it does not stop execution).
 - **Child tool isolation is not a code-execution security boundary.** It only constrains whether the writer/reviewer subagents can call host tools; it does not constrain the test subprocesses spawned by the runner.
 - The writer can modify the `scripts` field of `package.json` directly (`test` / `pretest` / `posttest` etc.), and the test command executes arbitrary commands from it; the test code itself is also produced by the writer. Therefore **"the reviewer looked at it first" must not be treated as a security guarantee for code execution**.
+
+## 2.0.0 engine state and concurrency boundaries
+
+- **State machine / Step pipeline**: the main flow is driven by 10 Steps plus a transition table. `StepResult.success` is true only for `HUMAN_GATE + OK`; every other transition is false. `output` may not contain `success` / `resultMessage`; cross-step messages go through `StepResult.message`.
+- **State version 2**: `WorkflowState.version: 2`. `load()` rejects 1.x state (`version !== 2`) instead of migrating; old tasks cannot be rolled back and must be re-run with 2.0.0.
+- **Corruption / crash recovery**: non-empty `corruptionFlags`, or a leftover `phase: 'running'` state at startup, goes straight to `NEED_HUMAN` without re-running any Step.
+- **Persistence boundary**: only recovery-relevant fields such as `writtenFiles` are persisted. `finalFiles` / `runner` / `sandboxPlan` / `rollbackPointCaptured` / `sandboxDisabledByConsent` / `resultMessage` / `success` and transient snapshot fields are never written to the state file.
+- **Cross-process lock**: `stateDir/locks/{sanitizedTaskId}.lock`, acquired with `O_EXCL`; conflicts fail closed. A lock older than 10 minutes is treated as a leftover and may be overwritten. A killed process or failed `unlink` can leave a stale lock, blocking the same task until the TTL expires.
+- **Lock granularity**: the lock path uses only the taskId; the same taskId in different workspaces under the same `stateDir` will be treated as a conflict.
+- **Side-channel events**: listener exceptions are caught and ignored; they never affect success / resultMessage.
+- **Test command detection is fail-closed**: the runner selects the command from `package.json` / project markers / `test_*.py` / `*_test.py` / `test.js`; when it cannot decide, the Step returns `TEST_FAILED` with a clear message instead of falling back to `npm run test`.
 
 ## Post-test reconciliation (review target === final deliverable)
 
@@ -31,7 +42,7 @@ Before returning success, a final consistency assertion is enforced: `postDigest
 
 **Review completeness is likewise fail-closed.** When review input is truncated by a character cap (single file or total input), `reviewTruncated` is set; when a lockfile is sent only as a SHA256 digest it counts as not semantically reviewed (`reviewPartial`, with integrity guaranteed by the pre/post-test digest reconciliation). Under the default configuration neither path may pass: `success` is always false and the run goes to the human gate, with a report listing unreviewed files, per-file truncation positions and the total input cap. The only escape hatch is explicitly setting `allowTruncatedReview: true`: truncated/digest-only reviews may then pass, but the message is flagged as a security downgrade, `files` marks the unreviewed items and the log warns — **an explicit choice that lowers the security guarantee**, off by default.
 
-**Sensitive files are not sent to model review by default.** Files recognised by name (`.env` / `.env.*` / `*.pem` / `*.key` / `*.p12` / `*.pfx` / `id_rsa*` / `credentials*` / `secrets*` / `.npmrc` / `.netrc` etc.) never enter the review input (their content is not sent to the model), but they are still delivered and kept in the `files` manifest; the `message` lists the excluded files and they must be reviewed manually before merging. The F3 consistency assertion verifies coverage completeness as `iteratedKeys ∪ reviewExcluded === postDigest.keys()`. **Zero reviews never pass**: if every deliverable file is excluded by the sensitive rule (`iteratedKeys.length === 0`), the workflow returns `success:false` and goes to the human gate with the message "no file was sent to model review; all require manual confirmation". The excluded list is also persisted in the state file's `reviewExcluded` field for audit traceability.
+**Sensitive files are not sent to model review by default.** Files recognised by name (`.env` / `.env.*` / `*.pem` / `*.key` / `*.p12` / `*.pfx` / `id_rsa*` / `credentials*` / `secrets*` / `.npmrc` / `.netrc` etc.) never enter the review input (their content is not sent to the model), but they are still delivered and kept in the `files` manifest; the `message` lists the excluded files and they must be reviewed manually before merging. The consistency assertion verifies coverage completeness as `iteratedKeys ∪ reviewExcluded === postDigest.keys()`. **Zero reviews never pass**: if every deliverable file is excluded by the sensitive rule (`iteratedKeys.length === 0`), the workflow returns `success:false` and goes to the human gate with the message "no file was sent to model review; all require manual confirmation". The excluded list is also persisted in the state file's `reviewExcluded` field for audit traceability.
 
 Differences go straight to the human gate instead of back to the writer for three reasons: test-time changes are not the writer's output, so the writer cannot see or explain them; they usually signal test-side injection/tampering or a broken test design and need human adjudication of the actual state; and sending them back would let the next round overwrite the evidence.
 
@@ -55,18 +66,18 @@ With the default host mode (or when the user confirms disabling the sandbox unde
 
 ## Key boundaries
 
-- **Independent workspace (version-control isolation only; test execution still runs with host-user privileges)**: DACW reads, writes and resets files only inside the designated workspace, never modifying the main branch or other directories; this is version-control-level isolation, not execution isolation.
+- **Independent workspace (version-control isolation only; test execution still runs with host-user privileges)**: DACW reads, writes and resets project files only inside the designated workspace; task state and rollback backups are written to `stateDir` (default `os.tmpdir()/dacw-state`). It does not modify the main branch, the DSH profile or other project directories; this is version-control-level isolation, not execution isolation.
 - **Execution isolation is off by default (boundary declaration #9)**: tests run writer-produced code with host-user privileges; container isolation is an optional hardening (enabled only when `sandbox.mode: "auto"`/`"docker"` is set explicitly).
 - The plugin runs inside the DSH Host process and reads/writes the workspace and state files through `node:fs`, outside the DSH session file sandbox; effective file permissions are those of the system account running the Harness.
 - Writer/reviewer are real subagent sessions (visible in the profile); with an explicitly configured model, the task description and workspace code are sent to the selected model provider.
 - The workspace is reset to the non-foundation file set every round — destructive by design; `workspacePolicy: "allow"` skips the empty-directory/marker check.
-- State files default to `os.tmpdir()/dacw-state` and contain the task description, test output and review text; they are never cleaned automatically and have no crash recovery.
+- State files default to `os.tmpdir()/dacw-state` and contain the task description, test output and review text; they are never cleaned automatically. At startup a leftover `phase: 'running'` state goes straight to `NEED_HUMAN` instead of re-running; 1.x state is rejected.
 - **Limits of audit evidence:** local logs can be modified by a local user and are not tamper-proof evidence; state files (including audit fields such as `secretScanHits`, `reviewExcluded`, `rollback`) use deterministic SHA-256 verification, which guards against accidental corruption but not against recomputation by a same-account local user. When adversarial evidence is required, export it and store it externally.
-- **Concurrency limits:** the current version does not support multiple tasks operating on the same workspace concurrently; call `dacw_rollback` after the task has terminated. Tasks on the same workspace are serialized in-process (`workspaceLocks`); there is no cross-process file lock.
+- **Concurrency limits:** tasks on the same workspace are serialized in-process (`workspaceLocks`), and a cross-process `O_EXCL` lock at `stateDir/locks/{taskId}.lock` fails closed on conflicts. A lock older than 10 minutes is treated as a leftover and may be overwritten. The lock path contains no workspace hash, so the same taskId in different workspaces under the same `stateDir` is treated as a conflict.
 - **Rollback recovery scope:** rollback restores file contents; it does not guarantee that file permissions, timestamps or extended attributes (macOS xattr) match the rollback point exactly. For exact recovery use git (in git workspaces DACW only provides instructions; it does not execute).
 - **Rollback authorization:** in git workspaces rollback only produces instructions and modifies no files. In non-git workspaces rollback is destructive: execution requires interactive confirmation (DSH `userQuestions`); when the host has no interaction capability, set the `DACW_ROLLBACK_TOKEN` environment variable (any non-empty value counts as explicit operator authorization). This mechanism prevents accidental triggering; it is not an adversarial defense against a main Agent with shell access.
 - **Rollback confirmation failure:** When the host provides `userQuestions` but the call fails (e.g., UI disconnected, timeout), DACW refuses the rollback instead of falling back to `DACW_ROLLBACK_TOKEN`—an interaction channel that exists but is unusable is treated as an abnormal host state, and fail-closed takes priority. The `DACW_ROLLBACK_TOKEN` authorization path is used only when the host does not provide `userQuestions` at all.
-- **Process interruption:** if the process is force-killed (SIGKILL / power loss) mid-task, the state file is not corrupted thanks to atomic writes, but an orphan backup directory may remain; it is cleaned automatically the next time the same `task_id` runs.
+- **Process interruption:** if the process is force-killed (SIGKILL / power loss) mid-task, the state file is not corrupted thanks to atomic writes, but an orphan backup directory or lock file may remain; the backup is cleaned automatically the next time the same `task_id` runs, and the lock is covered by the 10-minute TTL.
 - Child tool isolation relies on the host's `ctx.tools.restrict` and the `agent/created` event; when isolation or preset registration fails the run is refused by default. **Being unable to confirm isolation is itself a failure**: if the provider returns no valid childId, or the child context lacks validation capability such as `tools.schemas`, the call is aborted and never recorded as successful. The only escape hatch is explicitly setting `enforceChildToolIsolation=false` (accepting that children may inherit host tools); `allowInheritedPresets` is only meaningful as a companion option after the isolation requirement is turned off.
 - The tested project's dependencies must be installed manually; `node_modules` is treated as a trusted base — test processes can read and write them, especially in host mode.
 - The reviewer model can be hijacked by instructions planted in the workspace, and a well-formed forged PASS can still appear — **the human gate is the final line of defense**.
@@ -75,7 +86,7 @@ With the default host mode (or when the user confirms disabling the sandbox unde
 
 - Install only bundles you have reviewed and trust; installing/upgrading modifies the whole DSH profile.
 - Under the default configuration tests run with host-user privileges: use a dedicated or disposable environment under a least-privilege account, and make sure you trust the writer output and workspace contents.
-- For container isolation, install Docker and set `sandbox.mode: "docker"`/`"auto"` (sandbox branch); docker mode is not perfect isolation either.
+- For container isolation, install Docker and set `sandbox.mode: "docker"`/`"auto"`; docker mode is not perfect isolation either.
 - Use a dedicated empty workspace and back up files it can access.
 - Do not expose sensitive credentials or data to untrusted models.
 - Do not merge output before the NEED_HUMAN human review is complete.
