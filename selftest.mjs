@@ -15,6 +15,11 @@ const plugin = await import('./dist/plugin.js');
 const sandbox = await import('./dist/sandbox.js');
 const runnerModule = await import('./dist/runner.js');
 const secretsModule = await import('./dist/secrets.js');
+const generateStep = await import('./dist/steps/generate.js');
+const secretScanStep = await import('./dist/steps/secret_scan.js');
+const humanGateStep = await import('./dist/steps/human_gate.js');
+const mergeStep = await import('./dist/steps/merge.js');
+const sandboxCheckStep = await import('./dist/steps/sandbox_check.js');
 
 const { redactSecretsInText } = secretsModule;
 
@@ -2303,6 +2308,275 @@ await ta('P3：FATAL 异常 → resultMessage 写异常描述', async () => {
         assert.match(result.message, /工作流异常终止：boom-runner/);
     } finally {
         Runner.prototype.run = originalRun;
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+// ===== P4：测试补齐 =====
+
+const p4Log = { progress() { }, system() { }, success() { }, error() { } };
+const p4StateManager = () => ({ update: async () => { }, saveRunning: async () => { }, saveTransition: async () => { }, load: async () => null });
+const p4Host = (overrides = {}) => ({
+    options: { ...DEFAULT_ENGINE_OPTIONS, ...(overrides.options ?? {}) },
+    taskPrompt: 'p4',
+    stateDir: os.tmpdir(),
+    conversation: { checkpoint() { }, discardSinceCheckpoint: async () => { } },
+    log: p4Log,
+    safeChat: async () => ({ ok: true, text: '{}' }),
+    buildWriterPrompt: () => '',
+    chatTimeoutFor: () => 1,
+    chatTimeoutForChars: () => 1,
+    parseWriterDelta,
+    mergeDelta,
+    parseReviewVerdict,
+    isSensitiveReviewFile,
+    sniffTestCommand: () => ({ command: 'node', args: [] }),
+    formatDigestDiff: (diffs) => diffs.join('\n'),
+    buildManifest: () => '',
+    foundationReviewFiles: [],
+    lockReviewDigestFiles: [],
+    lockReviewDigestSet: new Set(),
+    suspiciousRe: /BYPASS/,
+    reviewerPrompt: 'review',
+    ...overrides,
+});
+const p4Ctx = (pipeline, host, extra = {}) => ({
+    currentState: 'GENERATE',
+    taskId: 'p4',
+    workspaceDir: os.tmpdir(),
+    stateManager: p4StateManager(),
+    sandboxPlan: pipeline.sandboxPlan,
+    round: 1,
+    feedback: null,
+    pipelineState: pipeline,
+    host,
+    ...extra,
+});
+
+await ta('P4：迁移表全量边（OK / 回边 / 终态 / 通配 / 表外）', async () => {
+    const okEdges = [
+        ['INIT', 'SANDBOX_CHECK'], ['SANDBOX_CHECK', 'CAPTURE_ROLLBACK'], ['CAPTURE_ROLLBACK', 'GENERATE'],
+        ['GENERATE', 'MERGE'], ['MERGE', 'PRE_TEST_SNAPSHOT'], ['PRE_TEST_SNAPSHOT', 'TEST'],
+        ['TEST', 'RECONCILE'], ['RECONCILE', 'REVIEW'], ['REVIEW', 'HUMAN_GATE'], ['HUMAN_GATE', 'NEED_HUMAN'],
+    ];
+    for (const [from, to] of okEdges) eq(nextStateFor(from, 'OK'), to, `${from}+OK`);
+    const errorEdges = [
+        ['SANDBOX_CHECK', 'SANDBOX_BLOCKED', 'NEED_HUMAN'],
+        ['CAPTURE_ROLLBACK', 'ROLLBACK_CAPTURE_FAILED', 'NEED_HUMAN'],
+        ['GENERATE', 'WRITER_FAILED', 'GENERATE'],
+        ['GENERATE', 'PARSE_FAILED', 'GENERATE'],
+        ['GENERATE', 'SECRET_HIT', 'GENERATE'],
+        ['PRE_TEST_SNAPSHOT', 'SNAPSHOT_FAILED', 'NEED_HUMAN'],
+        ['TEST', 'TEST_FAILED', 'GENERATE'],
+        ['RECONCILE', 'RECONCILE_FAILED', 'NEED_HUMAN'],
+        ['REVIEW', 'REVIEWER_FAILED', 'GENERATE'],
+        ['REVIEW', 'REJECTED', 'GENERATE'],
+        ['REVIEW', 'REVIEW_INCOMPLETE', 'NEED_HUMAN'],
+        ['REVIEW', 'ZERO_REVIEW', 'NEED_HUMAN'],
+        ['REVIEW', 'REVIEW_READ_FAILED', 'NEED_HUMAN'],
+        ['REVIEW', 'SUSPICIOUS_SIGNAL', 'NEED_HUMAN'],
+        ['REVIEW', 'REVALIDATION_FAILED', 'NEED_HUMAN'],
+        ['HUMAN_GATE', 'REVALIDATION_FAILED', 'NEED_HUMAN'],
+    ];
+    for (const [from, reason, to] of errorEdges) eq(nextStateFor(from, reason), to, `${from}+${reason}`);
+    for (const from of ['INIT', 'SANDBOX_CHECK', 'CAPTURE_ROLLBACK', 'GENERATE', 'MERGE', 'PRE_TEST_SNAPSHOT', 'TEST', 'RECONCILE', 'REVIEW', 'HUMAN_GATE', 'NEED_HUMAN']) {
+        eq(nextStateFor(from, 'FATAL'), 'NEED_HUMAN', `${from}+FATAL`);
+        eq(nextStateFor(from, 'ABORTED'), 'NEED_HUMAN', `${from}+ABORTED`);
+    }
+    assert.equal(nextStateFor('INIT', 'WRITER_FAILED'), undefined);
+    assert.equal(nextStateFor('NEED_HUMAN', 'OK'), undefined);
+});
+
+await ta('P4：终态 NEED_HUMAN 起步不再执行 Step', async () => {
+    let calls = 0;
+    const run = {
+        state: { currentState: 'NEED_HUMAN', corruptionFlags: [], status: 'NEED_HUMAN', phase: 'terminal', lastError: null, round: 1, feedback: null },
+        pipeline: P3_PIPELINE(),
+        stateManager: { update: async () => { calls += 1; }, saveRunning: async () => { calls += 1; }, saveTransition: async () => { calls += 1; } },
+        options: DEFAULT_ENGINE_OPTIONS,
+        workspaceDir: os.tmpdir(),
+        taskId: 'p4-terminal',
+        startTime: 0,
+        conversation: { checkpoint() { }, discardSinceCheckpoint: async () => { } },
+        rewriteCount: 0,
+        host: {},
+    };
+    await runStateMachine(run);
+    assert.equal(calls, 0);
+    assert.equal(run.state.currentState, 'NEED_HUMAN');
+});
+
+await ta('P4：回边上限 maxRounds=3（连续 REJECTED 2 次后转 NEED_HUMAN）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-backedge-'));
+    const ws = path.join(base, 'ws');
+    await fs.mkdir(ws, { recursive: true });
+    const originalRun = Runner.prototype.run;
+    Runner.prototype.run = async () => ({ success: true, output: 'ok', timedOut: false });
+    try {
+        let writerCalls = 0;
+        let reviewerCalls = 0;
+        const execute = engine.apply({
+            chat: async (agentId) => {
+                if (agentId === 'writer-agent') {
+                    writerCalls += 1;
+                    return JSON.stringify({ changed: [{ file: 'main.js', code: 'console.log(1);' }], deleted: [] });
+                }
+                reviewerCalls += 1;
+                return JSON.stringify({ verdict: 'REJECTED', reasons: ['no'] });
+            },
+            log: () => { },
+        }, { maxRounds: 3, stateDir: path.join(base, 'state') });
+        const result = await execute('p4-backedge', ws, 'task');
+        assert.equal(result.success, false);
+        assert.equal(result.round, 3);
+        assert.equal(writerCalls, 3);
+        assert.equal(reviewerCalls, 3);
+        assert.match(result.message, /达到最大轮次 \(3\)/);
+    } finally {
+        Runner.prototype.run = originalRun;
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P4：saveRunning 持久化边界（7 个运行时字段不落盘）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-persist-'));
+    const ws = path.join(base, 'ws');
+    const stateDir = path.join(base, 'state');
+    await fs.mkdir(ws, { recursive: true });
+    try {
+        const manager = new StateManager(stateDir, 'p4-persist', ws);
+        await manager.init('p4');
+        const pipeline = P3_PIPELINE();
+        pipeline.baseFiles = new Map([['a.js', 'x']]);
+        await manager.saveRunning({ ...convertToWorkflowState(pipeline, DEFAULT_ENGINE_OPTIONS), round: 1 });
+        const name = (await fs.readdir(stateDir)).find((entry) => entry.startsWith('state_'));
+        const raw = JSON.parse(await fs.readFile(path.join(stateDir, name), 'utf8'));
+        for (const key of ['finalFiles', 'runner', 'sandboxPlan', 'rollbackPointCaptured', 'sandboxDisabledByConsent', 'resultMessage', 'success']) {
+            assert.equal(Object.prototype.hasOwnProperty.call(raw, key), false, `不应落盘 ${key}`);
+        }
+        assert.ok(String(raw.writtenFiles).includes('a.js'));
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P4：feedback / diagnostics 通道（state 保存、pipeline 无键）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-channel-'));
+    const ws = path.join(base, 'ws');
+    await fs.mkdir(ws, { recursive: true });
+    try {
+        const manager = new StateManager(path.join(base, 'state'), 'p4-channel', ws);
+        await manager.init('p4');
+        await manager.saveRunning({ feedback: '上一轮失败原因', stepDiagnostics: { detail: 'diagnostic detail' } });
+        const loaded = await manager.load();
+        assert.equal(loaded.feedback, '上一轮失败原因');
+        eq(loaded.stepDiagnostics, { detail: 'diagnostic detail' });
+        assert.equal('feedback' in P3_PIPELINE(), false);
+        assert.equal('diagnostics' in P3_PIPELINE(), false);
+        assert.doesNotThrow(() => assertStepResult('SANDBOX_CHECK', {
+            output: {}, reasonCode: 'OK', success: false, diagnostics: { detail: 'x' },
+        }));
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('P4：generate Step 成功（output.writerDelta / success=false）', async () => {
+    const pipeline = P3_PIPELINE();
+    const host = p4Host({
+        options: { ...DEFAULT_ENGINE_OPTIONS, manifestMaxEntries: 20, writerOutputMaxChars: 1000, chatMaxAttempts: 1 },
+        safeChat: async () => ({ ok: true, text: JSON.stringify({ changed: [{ file: 'a.js', code: 'x' }], deleted: [] }) }),
+    });
+    const res = await generateStep.run(p4Ctx(pipeline, host));
+    eq(res.reasonCode, 'OK');
+    assert.equal(res.success, false);
+    eq(res.output.writerDelta.changed[0].file, 'a.js');
+});
+
+await ta('P4：generate Step 失败（WRITER_FAILED + feedback）', async () => {
+    const pipeline = P3_PIPELINE();
+    const host = p4Host({ safeChat: async () => ({ ok: false, reason: 'boom' }) });
+    const res = await generateStep.run(p4Ctx(pipeline, host));
+    eq(res.reasonCode, 'WRITER_FAILED');
+    assert.equal(res.success, false);
+    assert.match(res.feedback, /写手调用失败：boom/);
+});
+
+await ta('P4：secret_scan Step 命中（SECRET_HIT + feedback，不含原文）', async () => {
+    const pipeline = P3_PIPELINE();
+    pipeline.writerDelta = { changed: [{ file: 'a.js', code: 'AKIAABCDEFGHIJKLMNOP' }], deleted: [], legacyFull: false };
+    const host = p4Host({ options: { ...DEFAULT_ENGINE_OPTIONS, secretScanEnabled: true } });
+    const res = await secretScanStep.run(p4Ctx(pipeline, host));
+    eq(res.reasonCode, 'SECRET_HIT');
+    assert.equal(res.success, false);
+    assert.match(res.feedback, /秘密扫描/);
+    assert.ok(!res.feedback.includes('AKIAABCDEFGHIJKLMNOP'));
+});
+
+await ta('P4：human_gate Step（唯一 success=true）', async () => {
+    const pipeline = P3_PIPELINE();
+    pipeline.baseFiles = new Map([['a.js', 'x']]);
+    pipeline.finalFiles = ['a.js'];
+    pipeline.review = { escapedIncomplete: false, reviewExcluded: [], finalFiles: ['a.js'] };
+    const host = p4Host({ options: { ...DEFAULT_ENGINE_OPTIONS, sandboxExplicit: false } });
+    const res = await humanGateStep.run(p4Ctx(pipeline, host, { currentState: 'HUMAN_GATE' }));
+    eq(res.reasonCode, 'OK');
+    assert.equal(res.success, true);
+    assert.match(res.message, /需人工确认合入/);
+});
+
+await ta('P4：merge Step 未预期异常直接上抛（FATAL 边界）', async () => {
+    const pipeline = P3_PIPELINE();
+    const host = p4Host({ mergeDelta: () => { throw new Error('merge boom'); } });
+    await assert.rejects(() => mergeStep.run(p4Ctx(pipeline, host)), /工作区落盘崩溃，一致性已破坏：merge boom/);
+});
+
+await ta('P4：sandbox_check Step 阻断（SANDBOX_BLOCKED）', async () => {
+    const pipeline = P3_PIPELINE();
+    const host = p4Host({
+        options: {
+            ...DEFAULT_ENGINE_OPTIONS,
+            sandbox: { mode: 'docker' },
+            sandboxDetect: async () => ({ ok: false, reason: 'no docker' }),
+        },
+    });
+    const res = await sandboxCheckStep.run(p4Ctx(pipeline, host, { currentState: 'SANDBOX_CHECK' }));
+    eq(res.reasonCode, 'SANDBOX_BLOCKED');
+    assert.equal(res.success, false);
+    assert.match(res.message, /要求容器执行/);
+});
+
+await ta('P4：mergeAndRebuild 浅拷贝（旧引用反向修改不影响新 view）', async () => {
+    const base = P3_PIPELINE();
+    const next = mergeAndRebuild(base, { finalFiles: ['a.js'] });
+    assert.notEqual(next, base);
+    eq(next.finalFiles, ['a.js']);
+    base.finalFiles = ['b.js'];
+    eq(next.finalFiles, ['a.js']);
+    assert.equal(next.baseFiles, base.baseFiles);
+});
+
+await ta('P4：崩溃恢复（phase=running 重启 → NEED_HUMAN，不执行 Step）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-crash-'));
+    const ws = path.join(base, 'ws');
+    const stateDir = path.join(base, 'state');
+    await fs.mkdir(ws, { recursive: true });
+    try {
+        const manager = new StateManager(stateDir, 'p4-crash', ws);
+        await manager.init('p4 crash');
+        let chatCalls = 0;
+        const execute = engine.apply({
+            chat: async () => { chatCalls += 1; return '{}'; },
+            log: () => { },
+        }, { stateDir, maxRounds: 3 });
+        const result = await execute('p4-crash', ws, 'task');
+        assert.equal(chatCalls, 0, '崩溃恢复不应执行任何 Step');
+        assert.equal(result.success, false);
+        assert.match(result.message, /状态文件损坏.*crash_during_running/);
+        const loaded = await manager.load();
+        assert.equal(loaded.currentState, 'NEED_HUMAN');
+        assert.equal(loaded.phase, 'terminal');
+    } finally {
         await fs.rm(base, { recursive: true, force: true });
     }
 });
