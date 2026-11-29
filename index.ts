@@ -220,7 +220,6 @@ function logSystem(context: DSHContext, msg: string) { context.log(`[${getTimeSt
 function logSuccess(context: DSHContext, msg: string) { context.log(`✅ ${msg}`); }
 function logError(context: DSHContext, msg: string) { context.log(`❌ ${msg}`); }
 
-/** 日志美化：显示本次运行实际生效的写手/审查者模型配置（来源由 plugin.ts 解析）。 */
 function logModelConfig(context: DSHContext, roleModels: { writer: string; reviewer: string } | null) {
     if (!roleModels) return;
     context.log(`🧠 模型配置 | ✍️ 写手: ${roleModels.writer} | 🔍 审查者: ${roleModels.reviewer}`);
@@ -328,7 +327,7 @@ const REVIEWER_PROMPT =
     '格式为 {"verdict":"PASS"} 或 {"verdict":"REJECTED","reasons":["问题1","问题2"]}；' +
     '禁止输出任何其他判定性文字。PASS 仅表示你确认代码无安全、越权、边界问题，且完整实现了任务需求。';
 
-// 按项目标记文件嗅探测试命令（写手不控制命令）；无标记时回退 npm run test。
+// 测试命令由项目标记/文件特征选择（写手不控制）；无法确定时 fail-closed，不回退 npm。
 interface WriterDelta {
     changed: { file: string; code: string }[];
     deleted: string[];
@@ -428,7 +427,6 @@ function chatTimeoutFor(baseFiles: Map<string, string>, options: EngineOptions):
     return chatTimeoutForChars(totalChars, options);
 }
 
-// 迁移表 + 瘦主干
 export class IllegalTransitionError extends Error {
     constructor(message: string) { super(message); this.name = 'IllegalTransitionError'; }
 }
