@@ -1,5 +1,5 @@
-import { buildSandboxConsentRequest, describePolicy, detectDocker, resolveExecutionPolicy } from '../sandbox';
-import { Runner } from '../runner';
+import { buildSandboxConsentRequest, describePolicy, detectDocker, resolveExecutionPolicy } from '../infra/sandbox';
+import { Runner } from '../core/runner';
 import type { DacwStepContext, StepOutcome } from './shared';
 
 export async function run(ctx: DacwStepContext): Promise<StepOutcome> {

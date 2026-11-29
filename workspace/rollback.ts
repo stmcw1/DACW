@@ -5,8 +5,8 @@ import * as fsSync from 'fs';
 import * as crypto from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { StateManager } from './state_manager';
-import type { RollbackPoint, RollbackRecord, RollbackMode, StateChecksumFn } from './state_manager';
+import { StateManager } from '../core/state_manager';
+import type { RollbackPoint, RollbackRecord, RollbackMode, StateChecksumFn } from '../core/state_manager';
 import { isValidWorkspaceMarker } from './marker';
 import { enumerateWorkspace, listRootFoundationFiles, safeCleanWorkspace } from './workspace_fs';
 

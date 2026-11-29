@@ -150,7 +150,7 @@ node build.mjs        # dist/ 用 Node 内置类型擦除生成，不依赖 type
 node selftest.mjs     # 提交前请执行 build + selftest
 ```
 
-项目结构：`plugin.ts`（Host 半边）、`index.ts`（协调器）、`runner.ts`（运行机）、`sandbox.ts`（沙箱策略）、`secrets.ts`（秘密检测/脱敏）、`state_manager.ts`（状态）。图示见 [docs/dacw-workflow.html](docs/dacw-workflow.html)。完整配置默认值见 `plugin.ts` 的 `DEFAULT_PLUGIN_CONFIG` 与 `sandbox.ts` 的 `DEFAULT_SANDBOX_CONFIG`（`cordis.patch.yml` 可逐项覆盖）。实验性项目，接口与行为可能变化。
+项目结构：`plugin.ts`（Host 半边）、`index.ts`（协调器）、`core/runner.ts`（运行机）、`infra/sandbox.ts`（沙箱策略）、`infra/secrets.ts`（秘密检测/脱敏）、`core/state_manager.ts`（状态）。图示见 [docs/dacw-workflow.html](docs/dacw-workflow.html)。完整配置默认值见 `plugin.ts` 的 `DEFAULT_PLUGIN_CONFIG` 与 `infra/sandbox.ts` 的 `DEFAULT_SANDBOX_CONFIG`（`cordis.patch.yml` 可逐项覆盖）。实验性项目，接口与行为可能变化。
 
 ## 状态
 

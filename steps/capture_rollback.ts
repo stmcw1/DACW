@@ -1,4 +1,4 @@
-import { captureRollbackPoint } from '../rollback';
+import { captureRollbackPoint } from '../workspace/rollback';
 import type { DacwStepContext, StepOutcome } from './shared';
 
 export async function run(ctx: DacwStepContext): Promise<StepOutcome> {

@@ -1,4 +1,4 @@
-import { diffDigest, enumerateWorkspace, fingerprintProtectedDirs } from '../workspace_fs';
+import { diffDigest, enumerateWorkspace, fingerprintProtectedDirs } from '../workspace/workspace_fs';
 import type { DacwStepContext, StepOutcome } from './shared';
 
 export async function run(ctx: DacwStepContext): Promise<StepOutcome> {

@@ -1,6 +1,6 @@
 import * as path from 'path';
 import * as crypto from 'crypto';
-import { enumerateWorkspace, fingerprintProtectedDirs } from '../workspace_fs';
+import { enumerateWorkspace, fingerprintProtectedDirs } from '../workspace/workspace_fs';
 import type { DacwStepContext, StepOutcome } from './shared';
 
 export async function run(ctx: DacwStepContext): Promise<StepOutcome> {

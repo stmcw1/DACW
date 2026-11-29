@@ -1,4 +1,4 @@
-import { scanWriterOutputForSecrets } from '../secrets';
+import { scanWriterOutputForSecrets } from '../infra/secrets';
 import type { DacwStepContext, StepOutcome } from './shared';
 
 export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
