@@ -4,25 +4,131 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type publish to confirm manual publish'
+        required: true
+        type: string
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: npm-publish
     permissions:
       contents: read
       id-token: write
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
-      - name: Upgrade npm
-        run: npm install -g npm@latest
+          node-version: '24.22'
+          cache: npm
+
+      - name: Pin npm
+        run: npm install -g npm@11
+
+      - name: Verify manual confirmation
+        if: github.event_name == 'workflow_dispatch'
+        run: test "${{ inputs.confirm }}" = "publish"
+
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          PKG="$(node -p "require('./package.json').version")"
+          echo "tag=$TAG package=$PKG"
+          test "$TAG" = "$PKG"
+
       - name: Install dependencies
         run: npm ci
+
       - name: Build
         run: node build.mjs
+
+      - name: Selftest
+        run: node selftest.mjs
+
+      - name: Pack dry run
+        run: npm pack --dry-run
+
       - name: Stage publish to npm
-        run: npm stage publish --access public
+        run: |
+          set -o pipefail
+          npm stage publish --access public 2>&1 | tee stage-publish.log
+
+      - name: Summarize staged release
+        if: always()
+        run: |
+          node - <<'NODE' >> "$GITHUB_STEP_SUMMARY"
+          const { readFileSync } = require('node:fs')
+
+          let version = ''
+          try { version = JSON.parse(readFileSync('package.json', 'utf8')).version } catch {}
+          const pkg = `@stmcw1/dacw@${version}`
+
+          let log = null
+          try { log = readFileSync('stage-publish.log', 'utf8') } catch {}
+
+          const out = []
+          const id = log === null
+            ? null
+            : (log.replace(/\u001b\[[0-9;]*m/g, '').match(/staged with id\s+([A-Za-z0-9_-]+)/) || [])[1]
+
+          if (id) {
+            out.push(
+              '## npm 发布已暂存（尚未上线）',
+              '',
+              `\`${pkg}\` 已进入 npm 暂存区，当前不可安装。公开上架必须由维护者本人完成 2FA 批准。`,
+              '',
+              '| 项 | 值 |',
+              '| --- | --- |',
+              `| 包 | \`${pkg}\` |`,
+              `| stage-id | \`${id}\` |`,
+              '| 状态 | 已暂存，等待人工 approve |',
+              '',
+              '**下一步（人工执行，OIDC 令牌不能 approve）：**',
+              '',
+              '```bash',
+              `npm stage view ${id}      # 先核对 tarball 内容`,
+              `npm stage approve ${id}   # 批准上架，需要 2FA`,
+              `npm stage reject ${id}    # 本次发布作废时`,
+              '```',
+              '',
+              `> 同一版本只允许存在一个暂存项。重跑本工作流前必须先 \`npm stage reject ${id}\`，`,
+              '> 否则 stage 会因版本已被占用而失败。',
+            )
+          } else if (log === null) {
+            out.push(
+              '## 本次没有产出暂存版本',
+              '',
+              '运行在 `npm stage publish` 之前就结束了，npm 上没有本次的暂存项，无需任何收尾动作。',
+            )
+          } else {
+            out.push(
+              '## 未能从日志解析出 stage-id',
+              '',
+              '`stage-publish.log` 中没有 `staged with id ...`：发布步骤可能失败，或 npm 输出格式已变化。',
+              '',
+              '手工确认：',
+              '',
+              '```bash',
+              'npm stage list @stmcw1/dacw',
+              '```',
+              '',
+              `- 列表中有 ${pkg} 的暂存项 → 核对后 \`npm stage approve <stage-id>\`（需 2FA）。`,
+              '- 本次发布作废 → `npm stage reject <stage-id>`。',
+            )
+            console.error('::warning::npm stage 输出中未找到 stage-id，请用 npm stage list 手工确认暂存状态')
+          }
+
+          process.stdout.write(out.join('\n') + '\n')
+          NODE
