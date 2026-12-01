@@ -154,7 +154,7 @@ node selftest.mjs     # 提交前请执行 build + selftest
 
 结构：`plugin.ts`（Host 半边）、`index.ts`（协调器）、`core/`（状态/锁/运行机）、`workspace/`（文件系统/回滚/标记）、`infra/`（沙箱/秘密检测）、`steps/`（10 个 Step + shared）；配置默认值见 `DEFAULT_PLUGIN_CONFIG`（`plugin.ts`）与 `DEFAULT_SANDBOX_CONFIG`（`infra/sandbox.ts`），`cordis.patch.yml` 可逐项覆盖。
 
-实验性开发者预览（当前发布 `v2.0.0`，bundle `@stmcw1/dacw`）：接口与行为可能变化；`v2.0.0` 为 engine 重构（Step 流水线 + 迁移表状态机），不兼容 1.x state，旧任务需用 2.0.0 重跑。
+实验性开发者预览（当前发布 `v2.0.1`，bundle `@stmcw1/dacw`）：接口与行为可能变化；`v2.0.0` 为 engine 重构（Step 流水线 + 迁移表状态机），不兼容 1.x state，旧任务需用 2.x 重跑。
 
 ## 许可证
 

@@ -154,7 +154,7 @@ node selftest.mjs     # run build + selftest before submitting changes
 
 Layout: `plugin.ts` (Host half), `index.ts` (orchestrator), `core/` (state/lock/runner), `workspace/` (filesystem/rollback/marker), `infra/` (sandbox/secrets), `steps/` (10 Steps + shared); config defaults: `DEFAULT_PLUGIN_CONFIG` (`plugin.ts`) and `DEFAULT_SANDBOX_CONFIG` (`infra/sandbox.ts`), overridable per field via `cordis.patch.yml`.
 
-Experimental developer preview (current release `v2.0.0`, bundle `@stmcw1/dacw`): interfaces and behavior may change; `v2.0.0` is the engine refactor (Step pipeline + transition-table state machine), incompatible with 1.x state — old tasks must be re-run with 2.0.0.
+Experimental developer preview (current release `v2.0.1`, bundle `@stmcw1/dacw`): interfaces and behavior may change; `v2.0.0` was the engine refactor (Step pipeline + transition-table state machine), incompatible with 1.x state — old tasks must be re-run with 2.x.
 
 ## License
 
