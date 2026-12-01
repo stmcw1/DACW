@@ -47,8 +47,6 @@ Version index:
 - **Strict persistence boundary**: only recovery fields such as `writtenFiles` are persisted; `finalFiles` / `runner` / `sandboxPlan` / `rollbackPointCaptured` / `sandboxDisabledByConsent` / `resultMessage` / `success` and transient snapshots are never written to state.
 - **Layered layout**: `core/` (state / lock / runner), `workspace/` (filesystem / rollback / marker), `infra/` (sandbox / secrets), `steps/` (10 Steps + shared); dependencies flow one way, and `steps` never imports `index`.
 
-> Full design notes: [docs/DACW改进架构.md](docs/DACW改进架构.md) (Chinese).
-
 ### Added
 
 - `corruptionFlags`: recomputed on load (invalid `currentState` / `phase` / `foundationAtStart`) and stripped on save; corrupted state goes straight to `NEED_HUMAN`.

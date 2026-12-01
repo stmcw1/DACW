@@ -47,8 +47,6 @@
 - **严格持久化边界**：只持久化 `writtenFiles` 等恢复字段；`finalFiles` / `runner` / `sandboxPlan` / `rollbackPointCaptured` / `sandboxDisabledByConsent` / `resultMessage` / `success` 与 transient 快照不落盘。
 - **分层目录**：`core/`（状态 / 锁 / 运行机）、`workspace/`（文件系统 / 回滚 / 标记）、`infra/`（沙箱 / 秘密检测）、`steps/`（10 Step + shared）；依赖方向单向，`steps` 不 import `index`。
 
-> 完整设计说明见 [docs/DACW改进架构.md](docs/DACW改进架构.md)（中文）。
-
 ### 新增
 
 - `corruptionFlags`：加载时重新计算（非法 `currentState` / `phase` / `foundationAtStart`），落盘时剔除；损坏状态直接转 `NEED_HUMAN`。
