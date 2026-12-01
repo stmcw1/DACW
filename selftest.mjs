@@ -2759,7 +2759,7 @@ await ta('P4：test Step（TEST_FAILED + feedback）', async () => {
     }
 });
 
-await ta('P4：sniffTestCommand 特征推断（裸 .py → pytest / test.js → node / .NET → dotnet build）', async () => {
+await ta('P4：sniffTestCommand 特征推断（裸 .py → pytest / test.js → node / .NET → dotnet build + 产物重定向）', async () => {
     const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-sniff-'));
     const py = path.join(base, 'py');
     const js = path.join(base, 'js');
@@ -2779,6 +2779,11 @@ await ta('P4：sniffTestCommand 特征推断（裸 .py → pytest / test.js → 
         eq(sniffTestCommand(sln), { command: 'dotnet', args: ['build', 'Demo.sln'] });
         assert.ok(sandbox.TEST_TOOL_WHITELIST.includes('dotnet'), 'dotnet 必须在运行机白名单内');
         assert.match(sandbox.defaultImageForCommand('dotnet'), /dotnet/);
+        const scratch = path.join(os.tmpdir(), 'dacw-scratch-probe');
+        eq(testStep.dotnetScratchRedirectArgs(scratch), [
+            `-p:BaseIntermediateOutputPath=${path.join(scratch, 'obj')}${path.sep}`,
+            `-p:OutputPath=${path.join(scratch, 'bin')}${path.sep}`,
+        ]);
     } finally {
         await fs.rm(base, { recursive: true, force: true });
     }
