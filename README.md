@@ -41,7 +41,7 @@ DACW 是 **DSH Host 插件**：写手子代理按增量协议产出代码 → �
 - **秘密管控三层**：敏感文件不送模型审查，写手输出凭据扫描（命中即拒绝该轮），运行机输出脱敏（`[REDACTED:<类别>]`）。
 - **可配置模型**：写手/审查者独立配置，支持继承父会话/显式 `provider/model`/本地模型。
 - **回滚（人工触发）**：任务开始前捕获回滚点；`dacw_rollback` 需 `confirm: true` + 人工确认（无交互宿主需 `DACW_ROLLBACK_TOKEN`）。
-- **2.0.0 状态机**：10 个 Step + 迁移表驱动；`success` 仅 `HUMAN_GATE + OK`；`corruptionFlags`/崩溃恢复直接转 `NEED_HUMAN`；跨进程 `O_EXCL` 锁 + 10 分钟 TTL；旁路事件不干扰主干，变更见 [CHANGELOG.md](CHANGELOG.md)。
+- **2.0.0 状态机**：10 个 Step + 迁移表驱动；`success` 仅 `HUMAN_GATE + OK`；`corruptionFlags`/崩溃恢复直接转 `NEED_HUMAN`；跨进程 `O_EXCL` 锁 + 10 分钟 TTL，旁路事件不干扰主干。
 
 > **信任边界**：DACW 会执行模型生成的代码。测试在审查之前运行，审查是侦探性控制；子代理工具隔离不是代码执行的安全边界。详见 [SAFETY.md](SAFETY.md)。
 
@@ -53,7 +53,7 @@ DACW 是 **DSH Host 插件**：写手子代理按增量协议产出代码 → �
 
 ```bash
 node build.mjs                              # 构建 dist/（Node 内置类型擦除，无需 typescript）
-node selftest.mjs                           # 189 项回归自测
+node selftest.mjs                           # 回归自测
 npm pack --pack-destination ../dacw-pack    # 生成安装产物
 ```
 
@@ -137,25 +137,24 @@ config:
 ## 安全
 
 - **默认 `host` 无隔离**：测试以宿主用户权限运行写手产出的任意代码（含 `package.json` 的 test/pretest 脚本），结果标注【安全降级】/红色警告；仅在专用或一次性环境、最小权限账号下使用。
+- **.NET 工程只有编译门禁，没有行为测试**：`.sln` / `.csproj` 走 `dotnet build`，只验证能否编译；`success: true` 仅代表编译通过 + 审查 PASS，不代表模组能加载、不崩溃或符合需求。
 - **审查完整性默认 fail-closed**：审查输入被截断、或锁文件仅送 SHA256 摘要时 `success` 恒为 false；`allowTruncatedReview: true` 可显式放行（**降低安全保证**，message/files/日志会标注）。
 - **敏感文件不送模型审查**：按文件名识别（`.env`、`*.pem`、`*.key`、`credentials*`、`secrets*`、`id_rsa*` 等），内容不发给模型，但仍交付并保留在 `files` 清单中，需人工审阅。
 - **审计边界**：状态文件与日志使用确定性 SHA-256 防意外损坏，不防同账号本地用户重算；需要强证据请导出并外部存证。
 - **人工闸门是最终兜底**：PASS 但含可疑字样、审查不完整、测试后对账不一致等一律转人工。
 
-完整边界、执行顺序与免责声明见 [SAFETY.md](SAFETY.md)；已知限制见 [ROADMAP.md](ROADMAP.md)「4b」。
+完整边界、执行顺序与免责声明见 [SAFETY.md](SAFETY.md)。
 
-## 开发
+## 开发与状态
 
 ```bash
-node build.mjs        # dist/ 用 Node 内置类型擦除生成，不依赖 typescript，不入库
+node build.mjs        # dist/ 由 Node 内置类型擦除生成，不依赖 typescript，不入库
 node selftest.mjs     # 提交前请执行 build + selftest
 ```
 
-项目结构：`plugin.ts`（Host 半边）、`index.ts`（协调器）、`core/`（状态/锁/运行机）、`workspace/`（文件系统/回滚/标记）、`infra/`（沙箱/秘密检测）、`steps/`（10 个 Step + shared）。图示见 [docs/dacw-workflow.html](docs/dacw-workflow.html)，完整配置默认值见 `plugin.ts` 的 `DEFAULT_PLUGIN_CONFIG` 与 `infra/sandbox.ts` 的 `DEFAULT_SANDBOX_CONFIG`（`cordis.patch.yml` 可逐项覆盖），完整变更与架构要点见 [CHANGELOG.md](CHANGELOG.md)；实验性项目，接口与行为可能变化。
+结构：`plugin.ts`（Host 半边）、`index.ts`（协调器）、`core/`（状态/锁/运行机）、`workspace/`（文件系统/回滚/标记）、`infra/`（沙箱/秘密检测）、`steps/`（10 个 Step + shared）；配置默认值见 `DEFAULT_PLUGIN_CONFIG`（`plugin.ts`）与 `DEFAULT_SANDBOX_CONFIG`（`infra/sandbox.ts`），`cordis.patch.yml` 可逐项覆盖。
 
-## 状态
-
-实验性开发者预览（当前发布版本 `v2.0.0`，bundle `@stmcw1/dacw`）：构建冒烟与 189 项回归自测通过；`v2.0.0` 为 engine 重构（Step 流水线 + 迁移表状态机），不兼容 1.x state 文件，旧任务无法回滚，需使用 2.0.0 重新运行；`v1.1.2` 适配 DSH 0.2.2-rc.5 子代理扁平化契约。默认执行隔离关闭（`host`）。已知限制见 [ROADMAP.md](ROADMAP.md)「4b」。
+实验性开发者预览（当前发布 `v2.0.1`，bundle `@stmcw1/dacw`）：接口与行为可能变化；`v2.0.0` 为 engine 重构（Step 流水线 + 迁移表状态机），不兼容 1.x state，旧任务需用 2.x 重跑。
 
 ## 许可证
 

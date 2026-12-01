@@ -1,6 +1,6 @@
 {
   "name": "@stmcw1/dacw",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Defensive Agent Coding Workflow (DACW) as a DSH Host plugin: an AI writer proposes code, a deterministic runner tests it, a separate reviewer audits it, and a human gate decides the merge.",
   "keywords": [
     "dacw",
@@ -43,7 +43,8 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=24.9"
+    "node": ">=24.9",
+    "dsh": ">=0.2.2-rc.5"
   },
   "scripts": {
     "build": "node build.mjs",

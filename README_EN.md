@@ -19,7 +19,7 @@ Let AI write the code, let machines verify it, and let humans make the final cal
 
 </div>
 
-DACW is a **DSH Host plugin**: a writer subagent emits code under an incremental protocol → a deterministic runner executes the project's own tests → an independent reviewer returns a JSON verdict → the workflow stops at the human gate. Every failure and anomaly path converges to `NEED_HUMAN` — **nothing is ever merged automatically**.
+DACW is a **DSH Host plugin**: a writer subagent emits code under an incremental protocol → a deterministic runner executes the project's own tests (for .NET projects, a compile gate) → an independent reviewer returns a JSON verdict → the workflow stops at the human gate. Every failure and anomaly path converges to `NEED_HUMAN` — **nothing is ever merged automatically**.
 
 ## How it works
 
@@ -41,7 +41,7 @@ Writer → Orchestrator (validate / merge / write) → Runner (project tests) �
 - **Secret controls, three layers**: sensitive files are not sent to model review, writer-output credentials are scanned (a hit rejects that round), runner output is redacted (`[REDACTED:<category>]`).
 - **Configurable models**: writer/reviewer configured independently — inherit the parent session, explicit `provider/model`, or local models.
 - **Rollback (human-triggered)**: a rollback point is captured before the task starts; `dacw_rollback` requires `confirm: true` plus human confirmation (headless hosts need `DACW_ROLLBACK_TOKEN`).
-- **2.0.0 state machine**: 10 Steps + a transition table; `success` is true only for `HUMAN_GATE + OK`; `corruptionFlags`/crash recovery go straight to `NEED_HUMAN`; cross-process `O_EXCL` lock with a 10-minute TTL; side-channel events never affect the trunk; changes: [CHANGELOG_EN.md](CHANGELOG_EN.md).
+- **2.0.0 state machine**: 10 Steps + a transition table; `success` is true only for `HUMAN_GATE + OK`; `corruptionFlags`/crash recovery go straight to `NEED_HUMAN`; cross-process `O_EXCL` lock with a 10-minute TTL; side-channel events never affect the trunk.
 
 > **Trust boundary**: DACW executes model-generated code. Tests run before review, so review is a detective control; child tool isolation is not a code-execution security boundary. See [SAFETY_EN.md](SAFETY_EN.md).
 
@@ -53,7 +53,7 @@ Activation probes the required host capabilities and refuses to activate with a 
 
 ```bash
 node build.mjs                              # build dist/ (Node built-in type stripping, no typescript)
-node selftest.mjs                           # 189 regression vectors
+node selftest.mjs                           # regression self-test
 npm pack --pack-destination ../dacw-pack    # produce the install artifact
 ```
 
@@ -137,25 +137,24 @@ A resolution failure fails closed and never silently switches models. Local mode
 ## Safety
 
 - **Default `host` has no isolation**: tests run arbitrary writer-produced code (including `package.json` test/pretest scripts) with host-user privileges, flagged as a **[security downgrade]** / red warning; use only in a disposable or dedicated environment under a least-privilege account.
+- **.NET projects get a compile gate, not a behavioural test**: `.sln` / `.csproj` projects run `dotnet build`, which only proves the code compiles. For those projects `success: true` means "it compiles + the reviewer passed it", not that the mod loads, does not crash, or meets the requirement.
 - **Review completeness is fail-closed by default**: truncated review input or a lockfile sent only as a SHA256 digest makes `success` false; `allowTruncatedReview: true` explicitly lets it pass (**lowers the security guarantee**; message/files/logs are flagged).
 - **Sensitive files are not sent to model review**: identified by filename (`.env`, `*.pem`, `*.key`, `credentials*`, `secrets*`, `id_rsa*`, etc.); their content is not sent to the model, but they are still delivered and kept in the `files` manifest and must be reviewed manually.
 - **Audit boundary**: state files and logs use deterministic SHA-256 against accidental corruption, not against recomputation by a same-account local user; export and store evidence externally when strong evidence is required.
 - **The human gate is the final backstop**: PASS containing suspicious wording, incomplete review, post-test reconciliation mismatch, etc. all route to the human gate.
 
-See [SAFETY_EN.md](SAFETY_EN.md) for the full boundaries, execution order and disclaimer; known limitations: [ROADMAP.md](ROADMAP.md) section "4b".
+See [SAFETY_EN.md](SAFETY_EN.md) for the full boundaries, execution order and disclaimer.
 
-## Development
+## Development & status
 
 ```bash
 node build.mjs        # dist/ is generated with Node built-in type stripping; no typescript, not committed
 node selftest.mjs     # run build + selftest before submitting changes
 ```
 
-Project layout: `plugin.ts` (Host half), `index.ts` (orchestrator), `core/` (state/lock/runner), `workspace/` (filesystem/rollback/marker), `infra/` (sandbox/secrets), `steps/` (10 Steps + shared). Diagram: [docs/dacw-workflow.html](docs/dacw-workflow.html); config defaults live in `DEFAULT_PLUGIN_CONFIG` (`plugin.ts`) and `DEFAULT_SANDBOX_CONFIG` (`infra/sandbox.ts`); `cordis.patch.yml` can override each field; changes and architecture highlights: [CHANGELOG_EN.md](CHANGELOG_EN.md); experimental project; interfaces and behavior may change.
+Layout: `plugin.ts` (Host half), `index.ts` (orchestrator), `core/` (state/lock/runner), `workspace/` (filesystem/rollback/marker), `infra/` (sandbox/secrets), `steps/` (10 Steps + shared); config defaults: `DEFAULT_PLUGIN_CONFIG` (`plugin.ts`) and `DEFAULT_SANDBOX_CONFIG` (`infra/sandbox.ts`), overridable per field via `cordis.patch.yml`.
 
-## Status
-
-Experimental developer preview (current release `v2.0.0`, bundle `@stmcw1/dacw`): the build smoke check and 189 regression vectors pass; `v2.0.0` is the engine refactor (Step pipeline + transition-table state machine), incompatible with 1.x state files; old tasks cannot be rolled back and must be re-run with 2.0.0; `v1.1.2` adapts to the DSH 0.2.2-rc.5 flattened subagent contract. Execution isolation is off by default (`host`). Known limitations: [ROADMAP.md](ROADMAP.md) section "4b".
+Experimental developer preview (current release `v2.0.1`, bundle `@stmcw1/dacw`): interfaces and behavior may change; `v2.0.0` was the engine refactor (Step pipeline + transition-table state machine), incompatible with 1.x state — old tasks must be re-run with 2.x.
 
 ## License
 

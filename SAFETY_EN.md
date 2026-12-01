@@ -13,6 +13,7 @@ DACW runs (orchestrated by the 10-Step state machine in 2.0.0): writer emits a c
 - **Tests execute before any review.** By the time the reviewer (model or human) sees the code, it has already run once. Review is a *detective* control (it detects problems that already happened), **not a preventive control** (it does not stop execution).
 - **Child tool isolation is not a code-execution security boundary.** It only constrains whether the writer/reviewer subagents can call host tools; it does not constrain the test subprocesses spawned by the runner.
 - The writer can modify the `scripts` field of `package.json` directly (`test` / `pretest` / `posttest` etc.), and the test command executes arbitrary commands from it; the test code itself is also produced by the writer. Therefore **"the reviewer looked at it first" must not be treated as a security guarantee for code execution**.
+- **.NET projects get a compile gate, not a behavioural test.** `.sln` / `.csproj` projects run `dotnet build`, which only proves the code parses, types and references resolve, and the target framework matches; it never executes the mod's logic. For .NET projects "tests passed" therefore means only "it compiles" — it does not prove the mod loads, does not crash, or meets the requirement.
 
 ## 2.0.0 engine state and concurrency boundaries
 
@@ -23,7 +24,7 @@ DACW runs (orchestrated by the 10-Step state machine in 2.0.0): writer emits a c
 - **Cross-process lock**: `stateDir/locks/{sanitizedTaskId}.lock`, acquired with `O_EXCL`; conflicts fail closed. A lock older than 10 minutes is treated as a leftover and may be overwritten. A killed process or failed `unlink` can leave a stale lock, blocking the same task until the TTL expires.
 - **Lock granularity**: the lock path uses only the taskId; the same taskId in different workspaces under the same `stateDir` will be treated as a conflict.
 - **Side-channel events**: listener exceptions are caught and ignored; they never affect success / resultMessage.
-- **Test command detection is fail-closed**: the runner selects the command from `package.json` / project markers / `test_*.py` / `*_test.py` / `test.js`; when it cannot decide, the Step returns `TEST_FAILED` with a clear message instead of falling back to `npm run test`.
+- **Test command detection is fail-closed**: the runner selects the command from `package.json` / project markers / `test_*.py` / `*_test.py` / `test.js` / `.sln`·`.csproj`; when it cannot decide, the Step returns `TEST_FAILED` with a clear message instead of falling back to `npm run test`.
 
 ## Post-test reconciliation (review target === final deliverable)
 

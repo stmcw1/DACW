@@ -13,6 +13,7 @@ DACW 的执行顺序（2.0.0 由 10 Step 状态机编排）是「写手产出变
 - **测试在所有审查之前执行**。审查者（无论是模型还是人工）看到的代码都已经被执行过一次；审查是侦探性控制（发现已发生的问题），**不是预防性控制**（阻止执行）。
 - **子代理工具隔离不是代码执行的安全边界**。它只约束写手/审查者子代理能否调用宿主工具，不约束运行机执行的测试子进程。
 - 写手可以直接修改 `package.json` 的 `scripts` 字段（`test`/`pretest`/`posttest` 等），测试命令会执行其中的任意命令；测试代码本身也由写手产出。因此**不能把"审查者先看过"当作代码执行的安全保证**。
+- **.NET 工程走的是编译门禁，不是行为测试**：`.sln` / `.csproj` 项目执行 `dotnet build`，它只验证语法、类型、引用与目标框架能否编译，不执行模组逻辑。对 .NET 工程而言"测试通过"只等于"能编译"，不能证明模组能加载、不崩溃或符合需求。
 
 ## 2.0.0 engine 状态与并发边界
 
@@ -23,7 +24,7 @@ DACW 的执行顺序（2.0.0 由 10 Step 状态机编排）是「写手产出变
 - **跨进程锁**：`stateDir/locks/{sanitizedTaskId}.lock`，`O_EXCL` 获取；冲突 fail-closed。锁 mtime 超过 10 分钟视为残留并允许覆盖；进程强杀/`unlink` 失败可能留下锁文件，期间同任务会 fail-closed。
 - **锁粒度限制**：锁路径只用 taskId；同一 `stateDir` 下不同工作区复用同名 taskId 会误判并发。
 - **旁路事件**：`emitTransition` 的订阅者异常被捕获并忽略，不参与 success / resultMessage 判定。
-- **测试命令探测 fail-closed**：运行机按 `package.json` / 项目标记 / `test_*.py` / `*_test.py` / `test.js` 选择命令；无法确定时返回 `TEST_FAILED` 并给出明确提示，不回退 `npm run test`。
+- **测试命令探测 fail-closed**：运行机按 `package.json` / 项目标记 / `test_*.py` / `*_test.py` / `test.js` / `.sln`·`.csproj` 选择命令；无法确定时返回 `TEST_FAILED` 并给出明确提示，不回退 `npm run test`。
 
 ## 测试后对账（审查对象 === 最终交付物）
 
