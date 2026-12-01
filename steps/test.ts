@@ -1,5 +1,8 @@
 import type { DacwStepContext, StepOutcome } from './shared';
 
+/** dotnet 首次还原 + 编译远超运行机默认的 60s；超时会被判成测试失败并白白消耗轮次。 */
+const DOTNET_BUILD_TIMEOUT_MS = 300_000;
+
 export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
     const { log, sniffTestCommand } = ctx.host;
     log.progress('运行机测试中...');
@@ -13,7 +16,11 @@ export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
         const feedback = `[系统警告] ${message}。请补充 package.json 的 test 脚本或项目标记文件，或人工指定测试命令。`;
         return { output: {}, reasonCode: 'TEST_FAILED', success: false, feedback, message };
     }
-    const testRun = await ctx.pipelineState.runner.run(sniffed.command, sniffed.args);
+    const testRun = await ctx.pipelineState.runner.run(
+        sniffed.command,
+        sniffed.args,
+        sniffed.command === 'dotnet' ? DOTNET_BUILD_TIMEOUT_MS : undefined,
+    );
     await ctx.stateManager.update((s: any) => { s.testResult = testRun.output; });
     if (!testRun.success) {
         log.error(`测试未通过，打回重写。运行机输出：\n${testRun.output}`);

@@ -2759,17 +2759,26 @@ await ta('P4：test Step（TEST_FAILED + feedback）', async () => {
     }
 });
 
-await ta('P4：sniffTestCommand 特征推断（裸 .py → pytest / test.js → node）', async () => {
+await ta('P4：sniffTestCommand 特征推断（裸 .py → pytest / test.js → node / .NET → dotnet build）', async () => {
     const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p4-sniff-'));
     const py = path.join(base, 'py');
     const js = path.join(base, 'js');
-    await fs.mkdir(py, { recursive: true });
-    await fs.mkdir(js, { recursive: true });
+    const proj = path.join(base, 'proj');
+    const sln = path.join(base, 'sln');
+    for (const dir of [py, js, proj, sln]) await fs.mkdir(dir, { recursive: true });
     await fs.writeFile(path.join(py, 'test_sample.py'), 'def test_x():\n    assert True\n', 'utf8');
     await fs.writeFile(path.join(js, 'test.js'), 'console.log(1);\n', 'utf8');
+    // .csproj 没有测试入口，sniff 只给编译门禁；有 .sln 时优先它（dotnet 会因多工程歧义报错）。
+    await fs.writeFile(path.join(proj, 'Demo.csproj'), '<Project Sdk="Microsoft.NET.Sdk" />\n', 'utf8');
+    await fs.writeFile(path.join(sln, 'Demo.sln'), '\n', 'utf8');
+    await fs.writeFile(path.join(sln, 'Demo.csproj'), '<Project Sdk="Microsoft.NET.Sdk" />\n', 'utf8');
     try {
         eq(sniffTestCommand(py), { command: 'pytest', args: ['-q'] });
         eq(sniffTestCommand(js), { command: 'node', args: ['test.js'] });
+        eq(sniffTestCommand(proj), { command: 'dotnet', args: ['build', 'Demo.csproj'] });
+        eq(sniffTestCommand(sln), { command: 'dotnet', args: ['build', 'Demo.sln'] });
+        assert.ok(sandbox.TEST_TOOL_WHITELIST.includes('dotnet'), 'dotnet 必须在运行机白名单内');
+        assert.match(sandbox.defaultImageForCommand('dotnet'), /dotnet/);
     } finally {
         await fs.rm(base, { recursive: true, force: true });
     }

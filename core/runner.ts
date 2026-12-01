@@ -44,6 +44,11 @@ export function sniffTestCommand(workspaceDir: string): { command: string; args:
             .filter((entry) => entry.isFile())
             .map((entry) => entry.name);
     } catch { names = []; }
+    // 显式传工程文件：同目录存在多个 .sln/.csproj 时 `dotnet build` 会因歧义报错。
+    const solution = names.filter((name) => /\.sln$/i.test(name)).sort()[0];
+    if (solution) return { command: 'dotnet', args: ['build', solution] };
+    const dotnetProject = names.filter((name) => /\.(csproj|fsproj|vbproj)$/i.test(name)).sort()[0];
+    if (dotnetProject) return { command: 'dotnet', args: ['build', dotnetProject] };
     if (names.some((name) => /^test_.*\.py$/.test(name) || /.*_test\.py$/.test(name))) {
         return { command: 'pytest', args: ['-q'] };
     }

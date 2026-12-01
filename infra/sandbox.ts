@@ -10,7 +10,7 @@ import * as fsSync from 'fs';
 import * as crypto from 'crypto';
 
 /** 测试命令白名单：写手不控制测试命令（由 sniffTestCommand 决定），此表仍作为纵深防御保留。 */
-export const TEST_TOOL_WHITELIST = ['npm', 'pnpm', 'yarn', 'npx', 'node', 'python', 'python3', 'pytest', 'cargo', 'go'];
+export const TEST_TOOL_WHITELIST = ['npm', 'pnpm', 'yarn', 'npx', 'node', 'python', 'python3', 'pytest', 'cargo', 'go', 'dotnet'];
 
 export const SANDBOX_MODES = ['auto', 'docker', 'host'] as const;
 export type SandboxMode = (typeof SANDBOX_MODES)[number];
@@ -160,6 +160,8 @@ export function defaultImageForCommand(command: string): string {
             return 'rust:1-slim';
         case 'go':
             return 'golang:1.23-bookworm';
+        case 'dotnet':
+            return 'mcr.microsoft.com/dotnet/sdk:10.0';
         default:
             return 'node:22-bookworm-slim';
     }
