@@ -19,7 +19,7 @@ Let AI write the code, let machines verify it, and let humans make the final cal
 
 </div>
 
-DACW is a **DSH Host plugin**: a writer subagent emits code under an incremental protocol → a deterministic runner executes the project's own tests → an independent reviewer returns a JSON verdict → the workflow stops at the human gate. Every failure and anomaly path converges to `NEED_HUMAN` — **nothing is ever merged automatically**.
+DACW is a **DSH Host plugin**: a writer subagent emits code under an incremental protocol → a deterministic runner executes the project's own tests (for .NET projects, a compile gate) → an independent reviewer returns a JSON verdict → the workflow stops at the human gate. Every failure and anomaly path converges to `NEED_HUMAN` — **nothing is ever merged automatically**.
 
 ## How it works
 
@@ -53,7 +53,7 @@ Activation probes the required host capabilities and refuses to activate with a 
 
 ```bash
 node build.mjs                              # build dist/ (Node built-in type stripping, no typescript)
-node selftest.mjs                           # 189 regression vectors
+node selftest.mjs                           # regression vectors
 npm pack --pack-destination ../dacw-pack    # produce the install artifact
 ```
 
@@ -137,6 +137,7 @@ A resolution failure fails closed and never silently switches models. Local mode
 ## Safety
 
 - **Default `host` has no isolation**: tests run arbitrary writer-produced code (including `package.json` test/pretest scripts) with host-user privileges, flagged as a **[security downgrade]** / red warning; use only in a disposable or dedicated environment under a least-privilege account.
+- **.NET projects get a compile gate, not a behavioural test**: `.sln` / `.csproj` projects run `dotnet build`, which only proves the code compiles. For those projects `success: true` means "it compiles + the reviewer passed it", not that the mod loads, does not crash, or meets the requirement.
 - **Review completeness is fail-closed by default**: truncated review input or a lockfile sent only as a SHA256 digest makes `success` false; `allowTruncatedReview: true` explicitly lets it pass (**lowers the security guarantee**; message/files/logs are flagged).
 - **Sensitive files are not sent to model review**: identified by filename (`.env`, `*.pem`, `*.key`, `credentials*`, `secrets*`, `id_rsa*`, etc.); their content is not sent to the model, but they are still delivered and kept in the `files` manifest and must be reviewed manually.
 - **Audit boundary**: state files and logs use deterministic SHA-256 against accidental corruption, not against recomputation by a same-account local user; export and store evidence externally when strong evidence is required.
@@ -155,7 +156,7 @@ Project layout: `plugin.ts` (Host half), `index.ts` (orchestrator), `core/` (sta
 
 ## Status
 
-Experimental developer preview (current release `v2.0.0`, bundle `@stmcw1/dacw`): the build smoke check and 189 regression vectors pass; `v2.0.0` is the engine refactor (Step pipeline + transition-table state machine), incompatible with 1.x state files; old tasks cannot be rolled back and must be re-run with 2.0.0; `v1.1.2` adapts to the DSH 0.2.2-rc.5 flattened subagent contract. Execution isolation is off by default (`host`). Known limitations: [ROADMAP.md](ROADMAP.md) section "4b".
+Experimental developer preview (current release `v2.0.0`, bundle `@stmcw1/dacw`): the build smoke check and regression vectors pass; `v2.0.0` is the engine refactor (Step pipeline + transition-table state machine), incompatible with 1.x state files; old tasks cannot be rolled back and must be re-run with 2.0.0; `v1.1.2` adapts to the DSH 0.2.2-rc.5 flattened subagent contract. Execution isolation is off by default (`host`). Known limitations: [ROADMAP.md](ROADMAP.md) section "4b".
 
 ## License
 

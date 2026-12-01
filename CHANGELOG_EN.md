@@ -2,6 +2,27 @@
 
 [简体中文](CHANGELOG.md) | English
 
+## 2.0.1
+
+### Added
+
+- **`dotnet build` support**: `sniffTestCommand` recognises `.sln` / `.csproj` / `.fsproj` / `.vbproj` (`.sln` first; the project file is passed explicitly so `dotnet build` does not fail with an ambiguity error when a directory holds several), the runner whitelist and the Docker default image are updated, and the timeout is widened to 300s to cover the first restore plus build.
+- **Publish workflow pre-flight checks**: `workflow_dispatch` requires typing `publish`; `concurrency` serialises runs; a tag push verifies that the tag matches the `package.json` version; build, regression selftest and `npm pack --dry-run` run before publishing; after `npm stage publish` the stage-id and the approve / reject commands are written to the run summary.
+
+### Changed
+
+- **A .NET project gets a compile gate, not a behavioural test**: `.sln` / `.csproj` projects run `dotnet build`, which only proves the code compiles. For those projects `success: true` means "it compiles + the reviewer passed it", not that the mod loads, does not crash, or meets the requirement.
+- `engines` now declares the `dsh: ">=0.2.2-rc.5"` compatibility baseline.
+- The regression vector count is recorded in the CHANGELOG only; the README and the architecture notes no longer repeat it.
+
+### Fixed
+
+- **`dotnet build` polluting the workspace**: build products are redirected to a one-off temporary directory outside the workspace (command-line global properties `BaseIntermediateOutputPath` / `OutputPath`), so post-test reconciliation no longer flags `bin/` and `obj/` as files created during the test and routes the task to a human. Not injected in container mode, which builds a copy of the workspace.
+
+### Tests
+
+- 189 regression vectors pass; new assertions cover `.sln` / `.csproj` detection, the `dotnet` whitelist, the default image and the redirect arguments.
+
 ## 2.0.0
 
 ### Breaking Changes

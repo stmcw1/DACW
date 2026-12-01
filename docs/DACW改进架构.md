@@ -97,7 +97,7 @@ Step 执行
 
 ### 2.7 测试与验收
 
-- **189 项** selftest：迁移表、非法迁移、回边上限、success 断言、output 禁写键、feedback/diagnostics 通道、持久化边界、Step 单测、崩溃恢复、真实子进程锁、TTL 锁。
+- **回归 selftest**：迁移表、非法迁移、回边上限、success 断言、output 禁写键、feedback/diagnostics 通道、持久化边界、Step 单测、崩溃恢复、真实子进程锁、TTL 锁。
 - 构建：`node build.mjs` 生成 22 个模块，`dist/{core,workspace,infra,steps}/` 子目录。
 - 导出面：`dist/index.js` 24 个 Key（P5 的 `emitTransition` 加入后；P3 的 23 个为历史快照）。
 
