@@ -2,6 +2,13 @@
 
 [简体中文](CHANGELOG.md) | English
 
+Version index:
+
+- [2.0.1](#201) — `dotnet build` support, publish workflow pre-flight checks
+- [2.0.0](#200) — engine refactor (Step pipeline + transition-table state machine)
+
+---
+
 ## 2.0.1
 
 ### Added
@@ -22,6 +29,8 @@
 ### Tests
 
 - 189 regression vectors pass; new assertions cover `.sln` / `.csproj` detection, the `dotnet` whitelist, the default image and the redirect arguments.
+
+---
 
 ## 2.0.0
 
