@@ -53,7 +53,7 @@ Activation probes the required host capabilities and refuses to activate with a 
 
 ```bash
 node build.mjs                              # build dist/ (Node built-in type stripping, no typescript)
-node selftest.mjs                           # regression vectors
+node selftest.mjs                           # regression self-test
 npm pack --pack-destination ../dacw-pack    # produce the install artifact
 ```
 
@@ -156,7 +156,7 @@ Project layout: `plugin.ts` (Host half), `index.ts` (orchestrator), `core/` (sta
 
 ## Status
 
-Experimental developer preview (current release `v2.0.0`, bundle `@stmcw1/dacw`): the build smoke check and regression vectors pass; `v2.0.0` is the engine refactor (Step pipeline + transition-table state machine), incompatible with 1.x state files; old tasks cannot be rolled back and must be re-run with 2.0.0; `v1.1.2` adapts to the DSH 0.2.2-rc.5 flattened subagent contract. Execution isolation is off by default (`host`). Known limitations: [ROADMAP.md](ROADMAP.md) section "4b".
+Experimental developer preview (current release `v2.0.0`, bundle `@stmcw1/dacw`): `v2.0.0` is the engine refactor (Step pipeline + transition-table state machine), incompatible with 1.x state files, old tasks cannot be rolled back and must be re-run with 2.0.0; `v1.1.2` adapts to the DSH 0.2.2-rc.5 flattened subagent contract. Known limitations: [ROADMAP.md](ROADMAP.md) section "4b".
 
 ## License
 

@@ -156,7 +156,7 @@ node selftest.mjs     # 提交前请执行 build + selftest
 
 ## 状态
 
-实验性开发者预览（当前发布版本 `v2.0.0`，bundle `@stmcw1/dacw`）：构建冒烟与回归自测通过；`v2.0.0` 为 engine 重构（Step 流水线 + 迁移表状态机），不兼容 1.x state 文件，旧任务无法回滚，需使用 2.0.0 重新运行；`v1.1.2` 适配 DSH 0.2.2-rc.5 子代理扁平化契约。默认执行隔离关闭（`host`）。已知限制见 [ROADMAP.md](ROADMAP.md)「4b」。
+实验性开发者预览（当前发布版本 `v2.0.0`，bundle `@stmcw1/dacw`）：`v2.0.0` 为 engine 重构（Step 流水线 + 迁移表状态机），不兼容 1.x state 文件，旧任务无法回滚，需使用 2.0.0 重新运行；`v1.1.2` 适配 DSH 0.2.2-rc.5 子代理扁平化契约。已知限制见 [ROADMAP.md](ROADMAP.md)「4b」。
 
 ## 许可证
 
