@@ -14,7 +14,7 @@ import * as crypto from 'crypto';
 import { Runner, sniffTestCommand } from './core/runner';
 import { StateManager } from './core/state_manager';
 import type { StateChecksumFn, WorkflowState } from './core/state_manager';
-import type { PipelineState, ReasonCode, State, StepContext, StepHost, StepOutput, StepResult, TransitionEvent, TransitionListener } from './types';
+import type { PipelineState, ReasonCode, State, StepContext, StepHost, StepOutput, StepResult, TransitionEvent, TransitionListener, WriterDelta } from './types';
 import { LockLostError, TaskLock } from './core/lock';
 import { DEFAULT_SANDBOX_CONFIG, buildSandboxConsentRequest, describePolicy, detectDocker, normalizeSandboxConfig, resolveExecutionPolicy } from './infra/sandbox';
 import type { ExecutionPolicy, SandboxConfig, SandboxConsentRequest, SandboxConsentResult } from './infra/sandbox';
@@ -328,11 +328,6 @@ const REVIEWER_PROMPT =
     '禁止输出任何其他判定性文字。PASS 仅表示你确认代码无安全、越权、边界问题，且完整实现了任务需求。';
 
 // 测试命令由项目标记/文件特征选择（写手不控制）；无法确定时 fail-closed，不回退 npm。
-interface WriterDelta {
-    changed: { file: string; code: string }[];
-    deleted: string[];
-    legacyFull: boolean;
-}
 
 function extractJsonCandidates(cleanRaw: string): string[] {
     const candidates: string[] = [];

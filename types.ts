@@ -39,11 +39,11 @@ export interface WriterDelta {
 
 /** 审查阶段跨步明细（@transient，不落盘）。 */
 export interface ReviewState {
-    iteratedKeys: string[];
-    reviewExcluded: string[];
-    truncatedFiles: string[];
-    unreviewedFiles: string[];
-    lockDigestFiles: string[];
+    iteratedKeys: readonly string[];
+    reviewExcluded: readonly string[];
+    truncatedFiles: readonly string[];
+    unreviewedFiles: readonly string[];
+    lockDigestFiles: readonly string[];
     actualCodes: string;
     reviewTruncated: boolean;
     reviewPartial: boolean;
@@ -56,7 +56,7 @@ export interface ReviewState {
  */
 export interface PipelineState {
     baseFiles: ReadonlyMap<string, string>;
-    finalFiles: string[] | null;
+    finalFiles: readonly string[] | null;
     sandboxPlan: ExecutionPolicy;
     runner: Runner;
     rollbackPointCaptured: boolean;

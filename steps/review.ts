@@ -221,7 +221,7 @@ export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
     }
     let finalFiles = p.finalFiles;
     const boundaryProblems: string[] = [];
-    const sameKeySet = (keys: string[], expected: Map<string, string>): boolean =>
+    const sameKeySet = (keys: readonly string[], expected: Map<string, string>): boolean =>
         keys.length === expected.size && keys.every((key) => expected.has(key));
     const reviewedOrExcluded = new Set<string>([...iteratedKeys, ...reviewExcluded]);
     if (!escapedIncomplete && reviewedOrExcluded.size !== postDigest.size) {

@@ -1,5 +1,5 @@
 /** 仅类型检查；@ts-expect-error 未命中时 tsc 报 unused directive 即失败。 */
-import type { OutputKey, PipelineState, StepOutput, StepResult } from './types';
+import type { OutputKey, PipelineState, ReviewState, StepOutput, StepResult } from './types';
 
 declare const pipelineState: PipelineState;
 // @ts-expect-error ReadonlyMap 没有 set()
@@ -36,3 +36,15 @@ type CheckNoResultMessage = Assert<'resultMessage' extends OutputKey ? false : t
 const missingReasonCode: StepResult = { output: {}, success: false };
 // @ts-expect-error success 必须是 boolean
 const wrongSuccessType: StepResult = { output: {}, reasonCode: 'OK', success: 'yes' };
+
+declare const readonlyFinalFiles: readonly string[];
+// @ts-expect-error readonly string[] 没有 push
+readonlyFinalFiles.push('x');
+
+declare const readonlyReview: ReviewState;
+// @ts-expect-error readonly string[] 没有 push
+readonlyReview.iteratedKeys.push('a');
+// @ts-expect-error readonly string[] 没有 push
+readonlyReview.unreviewedFiles.push('a');
+// @ts-expect-error readonly string[] 没有 push
+readonlyReview.lockDigestFiles.push('a');
