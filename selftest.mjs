@@ -26,7 +26,7 @@ const testStep = await import('./dist/steps/test.js');
 const reconcileStep = await import('./dist/steps/reconcile.js');
 const reviewStep = await import('./dist/steps/review.js');
 const lockModule = await import('./dist/core/lock.js');
-const { TaskLock, LOCK_TTL_MS } = lockModule;
+const { TaskLock, LOCK_TTL_MS, LockLostError } = lockModule;
 
 const { redactSecretsInText } = secretsModule;
 
@@ -2915,6 +2915,163 @@ await ta('P5：锁文件被外部删除后 release 不崩溃', async () => {
         assert.equal(await p5Exists(lock.path), false);
     } finally {
         lock.release();
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+// ===== 2.0.2 Step 1：锁心跳 / UUID 防误删 / AbortSignal 穿透 =====
+
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const readLockFile = async (lockPath) => JSON.parse(await fs.readFile(lockPath, 'utf8'));
+
+await ta('2.0.2-1 ABA：B 抢锁后 A.release 不删锁文件', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-lk-aba-'));
+    const stateDir = path.join(base, 'state');
+    const holder = new TaskLock(stateDir, 'aba', { ttlMs: 60, heartbeatIntervalMs: 60_000, uuid: 'uuid-A' });
+    const rival = new TaskLock(stateDir, 'aba', { ttlMs: 60, heartbeatIntervalMs: 60_000, uuid: 'uuid-B' });
+    try {
+        holder.acquire();
+        await sleepMs(90);                       // holder 心跳不刷新 → 判残留
+        rival.acquire();
+        assert.equal((await readLockFile(holder.path)).uuid, 'uuid-B');
+        holder.release();                        // 仍 held，但锁已换主
+        assert.equal(await p5Exists(holder.path), true, 'ABA：A.release 不得删除 B 的锁');
+        assert.equal((await readLockFile(holder.path)).uuid, 'uuid-B');
+        assert.ok(holder.diagnostics.some((line) => line.includes('uuid-B')), JSON.stringify(holder.diagnostics));
+    } finally {
+        holder.release();
+        rival.release();
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('2.0.2-2 心跳保活：短 TTL 持锁期间他人持续冲突', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-lk-heartbeat-'));
+    const stateDir = path.join(base, 'state');
+    const holder = new TaskLock(stateDir, 'hb', { ttlMs: 120, heartbeatIntervalMs: 20, uuid: 'uuid-HB' });
+    try {
+        holder.acquire();
+        for (let i = 0; i < 6; i += 1) {
+            await sleepMs(50);                   // 累计 300ms，远超 TTL=120ms
+            assert.throws(
+                () => new TaskLock(stateDir, 'hb', { ttlMs: 120, heartbeatIntervalMs: 60_000 }).acquire(),
+                /并发冲突/,
+                `第 ${i + 1} 次抢占应被心跳挡住`,
+            );
+        }
+        assert.equal((await readLockFile(holder.path)).uuid, 'uuid-HB');
+        assert.equal(holder.signal.aborted, false);
+    } finally {
+        holder.release();
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('2.0.2-3 TTL 强抢：B 接管后 A 的 signal abort 且 release 不删 B 锁', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-lk-takeover-'));
+    const stateDir = path.join(base, 'state');
+    const victim = new TaskLock(stateDir, 'takeover', { ttlMs: 100, heartbeatIntervalMs: 220, uuid: 'uuid-A' });
+    const rival = new TaskLock(stateDir, 'takeover', { ttlMs: 100, heartbeatIntervalMs: 60_000, uuid: 'uuid-B' });
+    try {
+        victim.acquire();
+        await sleepMs(150);                      // 超过 TTL，victim 心跳尚未到点
+        rival.acquire();
+        assert.equal((await readLockFile(rival.path)).uuid, 'uuid-B');
+        await sleepMs(150);                      // 跨过 victim 的 220ms 心跳点
+        assert.equal(victim.signal.aborted, true, '心跳发现 uuid 不符必须 abort');
+        assert.ok(victim.signal.reason instanceof LockLostError, String(victim.signal.reason));
+        victim.release();
+        assert.equal(await p5Exists(victim.path), true, 'victim.release 不得删除 B 的锁');
+        assert.equal((await readLockFile(victim.path)).uuid, 'uuid-B');
+    } finally {
+        victim.release();
+        rival.release();
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('2.0.2-4 signal 穿透：锁丢失终止子进程，Step 收到 LockLostError', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-lk-signal-'));
+    const ws = path.join(base, 'ws');
+    await fs.mkdir(ws, { recursive: true });
+    const pidFile = path.join(ws, 'child.pid');
+    const script = "require('fs').writeFileSync('child.pid', String(process.pid)); setInterval(() => { }, 1000);";
+    try {
+        const controller = new AbortController();
+        const runner = new Runner(ws, { kind: 'host' }, controller.signal);
+        const outcome = runner.run('node', ['-e', script], 30_000).then(() => null, (e) => e);
+        for (let i = 0; i < 150 && !(await p5Exists(pidFile)); i += 1) await sleepMs(20);
+        assert.equal(await p5Exists(pidFile), true, '测试子进程未启动');
+        const childPid = Number(await fs.readFile(pidFile, 'utf8'));
+        controller.abort(new LockLostError('测试：运行中锁丢失'));
+        const caught = await outcome;
+        assert.ok(caught instanceof LockLostError, `期望 LockLostError，实际 ${caught && caught.name}`);
+        let alive = true;
+        for (let i = 0; i < 50; i += 1) {
+            try { process.kill(childPid, 0); } catch { alive = false; break; }
+            await sleepMs(20);
+        }
+        assert.equal(alive, false, `锁丢失后子进程 ${childPid} 必须被终止`);
+
+        // Step 层：AbortError 必须映射回 LockLostError 上抛，不得吞成 TEST_FAILED。
+        const controller2 = new AbortController();
+        const stepOutcome = testStep.run({
+            currentState: 'TEST',
+            taskId: 'lk-signal-step',
+            workspaceDir: ws,
+            stateManager: { update: async () => { } },
+            sandboxPlan: { kind: 'host' },
+            round: 1,
+            feedback: null,
+            lockSignal: controller2.signal,
+            pipelineState: { baseFiles: new Map(), writerDelta: null, runner: new Runner(ws, { kind: 'host' }, controller2.signal) },
+            host: {
+                log: { progress() { }, system() { }, success() { }, error() { } },
+                sniffTestCommand: () => ({ command: 'node', args: ['-e', script] }),
+            },
+        }).then(() => null, (e) => e);
+        setTimeout(() => controller2.abort(new LockLostError('测试：Step 阶段锁丢失')), 300);
+        const stepError = await stepOutcome;
+        assert.ok(stepError instanceof LockLostError, `Step 应抛出 LockLostError，实际 ${stepError && stepError.name}`);
+        assert.match(stepError.message, /锁丢失/);
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('2.0.2-5 状态机：锁丢失转 NEED_HUMAN，WorkflowState 无新增落盘字段', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-lk-statemachine-'));
+    const ws = path.join(base, 'ws');
+    const stateDir = path.join(base, 'state');
+    await fs.mkdir(ws, { recursive: true });
+    await fs.writeFile(path.join(ws, 'package.json'), JSON.stringify({ name: 'fixture', version: '1.0.0', scripts: { test: 'exit 0' } }), 'utf8');
+    const originalRun = Runner.prototype.run;
+    Runner.prototype.run = async () => { throw new LockLostError('模拟：锁在测试期间被抢占'); };
+    try {
+        const execute = engine.apply({
+            chat: async (agentId) => (agentId === 'writer-agent'
+                ? JSON.stringify({ changed: [{ file: 'main.js', code: 'console.log(1);' }], deleted: [] })
+                : JSON.stringify({ verdict: 'PASS', reasons: [] })),
+            log: () => { },
+        }, { maxRounds: 1, stateDir });
+        const result = await execute('lk-sm', ws, 'task');
+        assert.equal(result.success, false);
+        assert.equal(result.status, 'NEED_HUMAN');
+        assert.match(result.message, /锁已丢失/);
+        const stateFile = (await fs.readdir(stateDir)).find((name) => name.startsWith('state_lk-sm_'));
+        assert.ok(stateFile, `未找到状态文件：${(await fs.readdir(stateDir)).join(', ')}`);
+        const persisted = JSON.parse(await fs.readFile(path.join(stateDir, stateFile), 'utf8'));
+        assert.equal(persisted.currentState, 'NEED_HUMAN');
+        assert.equal(persisted.phase, 'terminal');
+        for (const key of ['lockSignal', 'lockController', 'controller', 'signal', 'heartbeatAt', 'heartbeatTimer']) {
+            assert.equal(Object.prototype.hasOwnProperty.call(persisted, key), false, `落盘出现新字段 ${key}`);
+        }
+        eq(Object.keys(engine.convertToWorkflowState({
+            baseFiles: new Map(), finalFiles: null, sandboxPlan: { kind: 'host' }, runner: {},
+            rollbackPointCaptured: false, sandboxDisabledByConsent: false, resultMessage: null, success: false,
+        }, { manifestMaxEntries: 10 })), ['writtenFiles']);
+    } finally {
+        Runner.prototype.run = originalRun;
         await fs.rm(base, { recursive: true, force: true });
     }
 });
