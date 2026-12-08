@@ -20,6 +20,7 @@ import {
 } from '../infra/sandbox';
 import type { ExecutionPolicy } from '../infra/sandbox';
 import { redactSecretsInText } from '../infra/secrets';
+import { LockLostError } from './lock';
 
 /** 按项目标记/文件特征选择测试命令；无法确定时 fail-closed，不回退 npm。 */
 export function sniffTestCommand(workspaceDir: string): { command: string; args: string[] } {
@@ -81,6 +82,8 @@ interface SpawnCollectOptions {
 export class Runner {
     private workspaceDir: string;
     private policy: ExecutionPolicy;
+    /** 任务锁存续信号：abort 时终止在跑的子进程并按锁丢失上抛。 */
+    private readonly signal: AbortSignal | null;
     private readonly MAX_OUTPUT_CHARS = 50_000;
     private readonly HARD_LIMIT_CHARS = 100_000;
     private readonly KILL_GRACE_MS = 2_000;
@@ -94,9 +97,19 @@ export class Runner {
         yarn: ['node_modules', 'yarn', 'bin', 'yarn.js'],
     };
 
-    constructor(workspaceDir: string, policy: ExecutionPolicy = { kind: 'host' }) {
+    constructor(workspaceDir: string, policy: ExecutionPolicy = { kind: 'host' }, signal?: AbortSignal) {
         this.workspaceDir = path.resolve(workspaceDir);
         this.policy = policy;
+        this.signal = signal ?? null;
+    }
+
+    /** 中止原因归一为 LockLostError：保留已有实例，其余包装并挂 cause。 */
+    private toLockLostError(reason: unknown, detail: string): LockLostError {
+        if (reason instanceof LockLostError) return reason;
+        const text = reason instanceof Error ? reason.message : String(reason ?? 'unknown');
+        const error = new LockLostError(`[DACW] ${detail}：${text}`);
+        (error as { cause?: unknown }).cause = reason;
+        return error;
     }
 
     private resolveCommandPath(bareName: string): { ok: true; absPath: string } | { ok: false; reason: string } {
@@ -272,7 +285,11 @@ export class Runner {
 
     /** 共享的「spawn → 收集输出 → 超时强杀」机制；host 与 docker 两条路径共用。 */
     private spawnAndCollect(opts: SpawnCollectOptions): Promise<RunResult> {
-        return new Promise<RunResult>((resolve) => {
+        const externalSignal = this.signal;
+        if (externalSignal?.aborted) {
+            return Promise.reject(this.toLockLostError(externalSignal.reason, '执行前锁已丢失，测试未启动'));
+        }
+        return new Promise<RunResult>((resolve, reject) => {
             let child: ChildProcess;
             try {
                 child = spawn(opts.file, opts.args, {
@@ -281,7 +298,8 @@ export class Runner {
                     shell: false,
                     detached: opts.detachGroup,
                     windowsHide: true,
-                    stdio: ['ignore', 'pipe', 'pipe']
+                    stdio: ['ignore', 'pipe', 'pipe'],
+                    signal: externalSignal ?? undefined,
                 });
             } catch (syncErr: any) {
                 return resolve({
@@ -297,6 +315,7 @@ export class Runner {
             let timedOut = false;
             let settled = false;
             let spawnError: Error | null = null;
+            let abortError: LockLostError | null = null;
             let exitCode: number | null = null;
             let exitSignal: NodeJS.Signals | null = null;
 
@@ -355,9 +374,16 @@ export class Runner {
             const finalize = () => {
                 if (settled) return;
                 settled = true;
+                externalSignal?.removeEventListener('abort', onAbort);
                 if (mainTimer) clearTimeout(mainTimer);
                 if (exitGraceTimer) clearTimeout(exitGraceTimer);
                 if (killGraceTimer) clearTimeout(killGraceTimer);
+
+                // 中止优先级最高：锁丢失不是「普通测试失败」，必须上抛给状态机。
+                if (abortError) {
+                    reject(abortError);
+                    return;
+                }
 
                 if (spawnError) {
                     resolve({
@@ -392,6 +418,15 @@ export class Runner {
                 killTree();
                 killGraceTimer = setTimeout(finalize, this.KILL_GRACE_MS);
             }, timeoutMs);
+
+            // 锁丢失：先杀掉进程树再落定；spawn 自身的 signal 也会触发一次 kill，互为兜底。
+            const onAbort = () => {
+                if (settled || abortError) return;
+                abortError = this.toLockLostError(externalSignal?.reason, '测试子进程被锁丢失信号终止');
+                killTree();
+                killGraceTimer = setTimeout(finalize, this.KILL_GRACE_MS);
+            };
+            externalSignal?.addEventListener('abort', onAbort, { once: true });
 
             child.on('exit', (code, signal) => {
                 exitCode = code;

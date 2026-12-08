@@ -41,7 +41,7 @@ export async function run(ctx: DacwStepContext): Promise<StepOutcome> {
         return { output: {}, reasonCode: 'SANDBOX_BLOCKED', success: false, message };
     }
     const effectivePlan = sandboxDisabledByConsent ? { kind: 'host' as const } : plan;
-    const runner = new Runner(ctx.workspaceDir, effectivePlan);
+    const runner = new Runner(ctx.workspaceDir, effectivePlan, ctx.lockSignal);
     if (effectivePlan.kind === 'host' && !sandboxDisabledByConsent && options.sandboxExplicit) {
         log.error('[警告] 你显式配置了 sandbox.mode="host"：测试将以宿主用户全权限直接执行（无隔离），'
             + '写手产出的任意代码——包括 package.json 的 test/pretest 等脚本——都将在你的账号下运行。'
