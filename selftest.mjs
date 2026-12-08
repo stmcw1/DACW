@@ -2645,10 +2645,11 @@ await ta('P5：旁路事件 listener 抛错不中断主干', async () => {
 await ta('P5：并发锁冲突 fail-closed；释放后可重新获取', async () => {
     const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p5-lock-'));
     const stateDir = path.join(base, 'state');
+    const ws = path.join(base, 'ws');
     try {
-        const first = new TaskLock(stateDir, 'p5-lock');
+        const first = new TaskLock(stateDir, 'p5-lock', ws);
         first.acquire();
-        const second = new TaskLock(stateDir, 'p5-lock');
+        const second = new TaskLock(stateDir, 'p5-lock', ws);
         assert.throws(() => second.acquire(), /并发冲突/);
         first.release();
         assert.equal(await p5Exists(first.path), false);
@@ -2664,7 +2665,7 @@ await ta('P5：成功流程结束后锁文件已释放', async () => {
     const ctx = await p5Run('release-success');
     try {
         assert.equal(ctx.result.success, true, ctx.result.message);
-        const lock = new TaskLock(ctx.stateDir, ctx.taskId);
+        const lock = new TaskLock(ctx.stateDir, ctx.taskId, ctx.ws);
         assert.equal(await p5Exists(lock.path), false);
     } finally {
         await fs.rm(ctx.base, { recursive: true, force: true });
@@ -2675,7 +2676,7 @@ await ta('P5：异常流程结束后锁文件已释放', async () => {
     const ctx = await p5Run('release-failure', { writerFails: true });
     try {
         assert.equal(ctx.result.success, false);
-        const lock = new TaskLock(ctx.stateDir, ctx.taskId);
+        const lock = new TaskLock(ctx.stateDir, ctx.taskId, ctx.ws);
         assert.equal(await p5Exists(lock.path), false);
     } finally {
         await fs.rm(ctx.base, { recursive: true, force: true });
@@ -2685,8 +2686,9 @@ await ta('P5：异常流程结束后锁文件已释放', async () => {
 await ta('P5：过期锁可被覆盖（宿主异常退出兜底）', async () => {
     const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p5-stale-'));
     const stateDir = path.join(base, 'state');
+    const ws = path.join(base, 'ws');
     try {
-        const lock = new TaskLock(stateDir, 'p5-stale');
+        const lock = new TaskLock(stateDir, 'p5-stale', ws);
         await fs.mkdir(path.dirname(lock.path), { recursive: true });
         await fs.writeFile(lock.path, 'stale', 'utf8');
         const old = new Date(Date.now() - LOCK_TTL_MS - 1_000);
@@ -2885,16 +2887,17 @@ await ta('P4：feedback 跨轮真实流转（REJECTED → 下一轮 writer promp
 await ta('P5：真实子进程并发锁 fail-closed', async () => {
     const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p5-multiproc-'));
     const stateDir = path.join(base, 'state');
-    const lock = new TaskLock(stateDir, 'p5-mp');
+    const ws = path.join(base, 'ws');
+    const lock = new TaskLock(stateDir, 'p5-mp', ws);
     try {
         lock.acquire();
         const script = "import { TaskLock } from './dist/core/lock.js';"
-            + " const lock = new TaskLock(process.env.LOCK_DIR, 'p5-mp');"
+            + " const lock = new TaskLock(process.env.LOCK_DIR, 'p5-mp', process.env.LOCK_WS);"
             + " try { lock.acquire(); console.log('ACQUIRED'); }"
             + " catch (e) { console.log('FAILED:' + e.message); }";
         const { stdout } = await execFileAsync('node', ['--input-type=module', '-e', script], {
             cwd: path.resolve(import.meta.dirname),
-            env: { ...process.env, LOCK_DIR: stateDir },
+            env: { ...process.env, LOCK_DIR: stateDir, LOCK_WS: ws },
             windowsHide: true,
         });
         assert.match(stdout, /FAILED:.*并发冲突/);
@@ -2907,7 +2910,8 @@ await ta('P5：真实子进程并发锁 fail-closed', async () => {
 await ta('P5：锁文件被外部删除后 release 不崩溃', async () => {
     const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-p5-lockgone-'));
     const stateDir = path.join(base, 'state');
-    const lock = new TaskLock(stateDir, 'p5-lockgone');
+    const ws = path.join(base, 'ws');
+    const lock = new TaskLock(stateDir, 'p5-lockgone', ws);
     try {
         lock.acquire();
         await fs.unlink(lock.path);
@@ -2927,8 +2931,9 @@ const readLockFile = async (lockPath) => JSON.parse(await fs.readFile(lockPath, 
 await ta('2.0.2-1 ABA：B 抢锁后 A.release 不删锁文件', async () => {
     const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-lk-aba-'));
     const stateDir = path.join(base, 'state');
-    const holder = new TaskLock(stateDir, 'aba', { ttlMs: 60, heartbeatIntervalMs: 60_000, uuid: 'uuid-A' });
-    const rival = new TaskLock(stateDir, 'aba', { ttlMs: 60, heartbeatIntervalMs: 60_000, uuid: 'uuid-B' });
+    const ws = path.join(base, 'ws');
+    const holder = new TaskLock(stateDir, 'aba', ws, { ttlMs: 60, heartbeatIntervalMs: 60_000, uuid: 'uuid-A' });
+    const rival = new TaskLock(stateDir, 'aba', ws, { ttlMs: 60, heartbeatIntervalMs: 60_000, uuid: 'uuid-B' });
     try {
         holder.acquire();
         await sleepMs(90);                       // holder 心跳不刷新 → 判残留
@@ -2948,13 +2953,14 @@ await ta('2.0.2-1 ABA：B 抢锁后 A.release 不删锁文件', async () => {
 await ta('2.0.2-2 心跳保活：短 TTL 持锁期间他人持续冲突', async () => {
     const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-lk-heartbeat-'));
     const stateDir = path.join(base, 'state');
-    const holder = new TaskLock(stateDir, 'hb', { ttlMs: 120, heartbeatIntervalMs: 20, uuid: 'uuid-HB' });
+    const ws = path.join(base, 'ws');
+    const holder = new TaskLock(stateDir, 'hb', ws, { ttlMs: 120, heartbeatIntervalMs: 20, uuid: 'uuid-HB' });
     try {
         holder.acquire();
         for (let i = 0; i < 6; i += 1) {
             await sleepMs(50);                   // 累计 300ms，远超 TTL=120ms
             assert.throws(
-                () => new TaskLock(stateDir, 'hb', { ttlMs: 120, heartbeatIntervalMs: 60_000 }).acquire(),
+                () => new TaskLock(stateDir, 'hb', ws, { ttlMs: 120, heartbeatIntervalMs: 60_000 }).acquire(),
                 /并发冲突/,
                 `第 ${i + 1} 次抢占应被心跳挡住`,
             );
@@ -2970,8 +2976,9 @@ await ta('2.0.2-2 心跳保活：短 TTL 持锁期间他人持续冲突', async 
 await ta('2.0.2-3 TTL 强抢：B 接管后 A 的 signal abort 且 release 不删 B 锁', async () => {
     const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-lk-takeover-'));
     const stateDir = path.join(base, 'state');
-    const victim = new TaskLock(stateDir, 'takeover', { ttlMs: 100, heartbeatIntervalMs: 220, uuid: 'uuid-A' });
-    const rival = new TaskLock(stateDir, 'takeover', { ttlMs: 100, heartbeatIntervalMs: 60_000, uuid: 'uuid-B' });
+    const ws = path.join(base, 'ws');
+    const victim = new TaskLock(stateDir, 'takeover', ws, { ttlMs: 100, heartbeatIntervalMs: 220, uuid: 'uuid-A' });
+    const rival = new TaskLock(stateDir, 'takeover', ws, { ttlMs: 100, heartbeatIntervalMs: 60_000, uuid: 'uuid-B' });
     try {
         victim.acquire();
         await sleepMs(150);                      // 超过 TTL，victim 心跳尚未到点
@@ -3072,6 +3079,90 @@ await ta('2.0.2-5 状态机：锁丢失转 NEED_HUMAN，WorkflowState 无新增�
         }, { manifestMaxEntries: 10 })), ['writtenFiles']);
     } finally {
         Runner.prototype.run = originalRun;
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+// ===== 2.0.2 Step 2：锁路径加 workspace 哈希 =====
+
+await ta('2.0.2-6 跨 workspace 同 taskId：互不冲突（S1 修复）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-lk-ws-iso-'));
+    const stateDir = path.join(base, 'state');
+    const lockA = new TaskLock(stateDir, 'shared-task', path.join(base, 'ws-a'));
+    const lockB = new TaskLock(stateDir, 'shared-task', path.join(base, 'ws-b'));
+    try {
+        lockA.acquire();
+        assert.notEqual(lockA.path, lockB.path, '不同 workspace 的锁路径必须不同');
+        assert.doesNotThrow(() => lockB.acquire(), '不同 workspace 同 taskId 不得被判并发冲突');
+        assert.equal(await p5Exists(lockA.path), true);
+        assert.equal(await p5Exists(lockB.path), true);
+    } finally {
+        lockA.release();
+        lockB.release();
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('2.0.2-7 同 workspace 同 taskId：仍 fail-closed 并发冲突', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-lk-ws-same-'));
+    const stateDir = path.join(base, 'state');
+    const ws = path.join(base, 'ws');
+    const first = new TaskLock(stateDir, 'same-task', ws);
+    const second = new TaskLock(stateDir, 'same-task', ws);
+    try {
+        first.acquire();
+        assert.equal(first.path, second.path, '同 workspace 必须命中同一锁文件');
+        assert.throws(() => second.acquire(), /并发冲突/);
+    } finally {
+        first.release();
+        second.release();
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('2.0.2-8 workspace 哈希稳定性：五种写法归一为同一 lockPath', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-lk-ws-hash-'));
+    const stateDir = path.join(base, 'state');
+    const abs = path.join(base, 'ws');
+    const variants = {
+        absolute: abs,
+        trailingSep: abs + path.sep,
+        forwardSlash: abs.split(path.sep).join('/'),
+        upperCase: abs.toUpperCase(),
+        relative: path.relative(process.cwd(), abs),
+    };
+    try {
+        const paths = {};
+        for (const [name, value] of Object.entries(variants)) {
+            paths[name] = new TaskLock(stateDir, 'hash-stable', value).path;
+        }
+        const unique = new Set(Object.values(paths));
+        assert.equal(unique.size, 1, `写法未归一：${JSON.stringify(paths)}`);
+        const other = new TaskLock(stateDir, 'hash-stable', path.join(base, 'ws-other')).path;
+        assert.notEqual(other, paths.absolute, '不同 workspace 必须得到不同哈希');
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('2.0.2-9 旧锁路径不读：遗留 locks/<taskId>.lock 不影响抢锁', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-lk-legacy-'));
+    const stateDir = path.join(base, 'state');
+    const ws = path.join(base, 'ws');
+    const legacyPath = path.join(stateDir, 'locks', 'legacy-task.lock');
+    await fs.mkdir(path.dirname(legacyPath), { recursive: true });
+    // Step 1 格式的"活锁"：新逻辑若仍读旧路径，这里必然抛并发冲突。
+    await fs.writeFile(legacyPath,
+        JSON.stringify({ uuid: 'legacy', pid: process.pid, createdAt: Date.now(), heartbeatAt: Date.now() }), 'utf8');
+    const lock = new TaskLock(stateDir, 'legacy-task', ws);
+    try {
+        assert.notEqual(lock.path, legacyPath, '新锁路径必须带 workspace 哈希');
+        lock.acquire();
+        assert.equal(await p5Exists(lock.path), true);
+        assert.equal(await p5Exists(legacyPath), true, '旧锁文件不应被读取或删除');
+        assert.equal(JSON.parse(await fs.readFile(legacyPath, 'utf8')).uuid, 'legacy');
+    } finally {
+        lock.release();
         await fs.rm(base, { recursive: true, force: true });
     }
 });
