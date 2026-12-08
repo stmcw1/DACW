@@ -545,7 +545,11 @@ function makeStepContext(run: RunContext): StepContext {
         sandboxPlan: run.pipeline.sandboxPlan,
         round: run.state.round,
         feedback: run.state.feedback,
-        pipelineState: run.pipeline,
+        // 交付冻结快照：外层属性 freeze → 越界赋值抛 TypeError（fail-fast）；
+        // baseFiles 用副本 → Step 对副本的 .set/.delete 不落入 run.pipeline（mergeAndRebuild 消费的是 run.pipeline 本体，不是副本）。
+        // 注意：freeze 不冻结 Map 内部槽；保护来自「副本 + 消费点用原对象」，不是来自 freeze。
+        // 不冻结 run.pipeline 本体：regulateNext / convergeToNeedHuman 需写 resultMessage/success。
+        pipelineState: Object.freeze({ ...run.pipeline, baseFiles: new Map(run.pipeline.baseFiles) }),
         lockSignal: run.lock ? run.lock.signal : new AbortController().signal,
         host: run.host,
     };

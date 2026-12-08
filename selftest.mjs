@@ -3167,4 +3167,116 @@ await ta('2.0.2-9 旧锁路径不读：遗留 locks/<taskId>.lock 不影响抢�
     }
 });
 
+// ===== 2.0.2 Step 3：baseFiles 冻结快照 + 副本 =====
+
+/**
+ * 跑一次真实工作流，并用 Object.freeze 探针捕获 makeStepContext 交付的快照。
+ * makeStepContext / STEP_REGISTRY 均未导出（架构已知妥协：注册表私有），无法注入自定义 Step，
+ * 因此用探针在真实交付点取证：若 makeStepContext 没有 freeze，探针永远不会被触发。
+ */
+const step3Run = async (tag, onSnapshot) => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), `dacw-s3-${tag}-`));
+    const ws = path.join(base, 'ws');
+    const stateDir = path.join(base, 'state');
+    await fs.mkdir(ws, { recursive: true });
+    await fs.writeFile(path.join(ws, 'package.json'), JSON.stringify({ name: 'fixture', version: '1.0.0', scripts: { test: 'exit 0' } }), 'utf8');
+    const originalRun = Runner.prototype.run;
+    const realFreeze = Object.freeze;
+    const snapshots = [];
+    Runner.prototype.run = async () => ({ success: true, output: 'ok', timedOut: false });
+    Object.freeze = function (value) {
+        const frozen = realFreeze(value);
+        if (frozen && typeof frozen === 'object' && frozen.baseFiles instanceof Map) {
+            snapshots.push(frozen);
+            if (onSnapshot) onSnapshot(frozen, snapshots.length);
+        }
+        return frozen;
+    };
+    try {
+        const execute = engine.apply({
+            chat: async (agentId) => (agentId === 'writer-agent'
+                ? JSON.stringify({ changed: [{ file: 'main.js', code: 'console.log(1);' }], deleted: [] })
+                : JSON.stringify({ verdict: 'PASS', reasons: [] })),
+            log: () => { },
+        }, { maxRounds: 1, stateDir });
+        const result = await execute(tag, ws, 'task');
+        return { base, ws, stateDir, result, snapshots };
+    } finally {
+        Object.freeze = realFreeze;
+        Runner.prototype.run = originalRun;
+    }
+};
+
+await ta('2.0.2-10 冻结快照：交付的 pipelineState 被 freeze，越界赋值抛 TypeError', async () => {
+    const ctx = await step3Run('freeze');
+    try {
+        assert.equal(ctx.result.success, true, ctx.result.message);
+        assert.ok(ctx.snapshots.length >= 10, `探针只捕获到 ${ctx.snapshots.length} 个快照（预期 ≥10）`);
+        const snap = ctx.snapshots[0];
+        assert.equal(Object.isFrozen(snap), true, 'makeStepContext 交付的必须是冻结对象');
+        assert.equal(snap.baseFiles instanceof Map, true);
+        assert.throws(() => { snap.success = true; }, TypeError);
+        assert.equal(snap.success, false, '越界赋值不得生效');
+        assert.throws(() => { snap.resultMessage = 'x'; }, TypeError);
+    } finally {
+        await fs.rm(ctx.base, { recursive: true, force: true });
+    }
+});
+
+await ta('2.0.2-11 副本隔离：篡改交付的 baseFiles 不落入 run.pipeline', async () => {
+    const ctx = await step3Run('poison', (snap, index) => {
+        // 只污染第 1 个快照（INIT 步）：模拟 rogue Step 就地增删。
+        // 不碰 MERGE 的快照——那里污染会经 output 合法通道进入新基线，测的就不是「副本隔离」了。
+        if (index === 1) snap.baseFiles.set('__poison__', 'x');
+    });
+    try {
+        assert.equal(ctx.result.success, true, ctx.result.message);
+        assert.equal(ctx.snapshots[0].baseFiles.has('__poison__'), true, '探针改写必须落在副本上（否则用例无意义）');
+        assert.equal(ctx.result.files.includes('__poison__'), false, '副本篡改不得进入 run.pipeline / 最终交付');
+    } finally {
+        await fs.rm(ctx.base, { recursive: true, force: true });
+    }
+});
+
+await ta('2.0.2-12 故意通道：output.baseFiles 仍可整体替换 pipeline', async () => {
+    const base = P3_PIPELINE();
+    const next = mergeAndRebuild(base, { baseFiles: new Map([['__intent__', 'y']]) });
+    assert.notEqual(next.baseFiles, base.baseFiles);
+    assert.deepEqual([...next.baseFiles.keys()], ['__intent__']);
+    assert.equal(next.baseFiles.get('__intent__'), 'y');
+    assert.equal(base.baseFiles.size, 0, '原 PipelineState 不受影响');
+});
+
+await ta('2.0.2-13 已知别名：REVIEW 返回的 finalFiles 与 pipelineState.finalFiles 内容相等', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-s3-alias-'));
+    const ws = path.join(base, 'ws');
+    await fs.mkdir(ws, { recursive: true });
+    await fs.writeFile(path.join(ws, 'a.js'), 'console.log(1);\n', 'utf8');
+    try {
+        const pipeline = P3_PIPELINE();
+        pipeline.postDigest = await enumerateWorkspace(ws);
+        pipeline.postProtected = await fingerprintProtectedDirs(ws);
+        pipeline.finalFiles = Array.from(pipeline.postDigest.keys());
+        const ctx = p4Ctx(pipeline, p4Host({ safeChat: async () => ({ ok: true, text: '{"verdict":"PASS"}' }) }),
+            { workspaceDir: ws, currentState: 'REVIEW' });
+        const res = await reviewStep.run(ctx);
+        eq(res.reasonCode, 'OK');
+        eq(res.output.finalFiles, pipeline.finalFiles);
+        // 当前允许与 pipelineState.finalFiles 同实例（review.ts 只做局部重赋值，无就地 push）。
+        // 若未来引入就地 push/修改，本断言应改为 assert.notEqual(res.output.finalFiles, pipeline.finalFiles)。
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('2.0.2-14 mergeAndRebuild 接收冻结 PipelineState 仍可重建（{...base} 覆盖）', async () => {
+    const frozen = Object.freeze({ ...P3_PIPELINE(), baseFiles: new Map([['main.js', 'x']]) });
+    assert.equal(Object.isFrozen(frozen), true);
+    const next = mergeAndRebuild(frozen, { finalFiles: ['main.js'] });
+    assert.notEqual(next, frozen);
+    assert.equal(Object.isFrozen(next), false, '新 PipelineState 必须可写（主干要写 resultMessage/success）');
+    eq(next.finalFiles, ['main.js']);
+    assert.equal(next.baseFiles.get('main.js'), 'x');
+});
+
 console.log(`\n结果：${pass} 通过，${fail} 失败`);process.exit(fail > 0 ? 1 : 0);
