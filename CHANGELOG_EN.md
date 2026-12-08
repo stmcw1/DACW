@@ -4,8 +4,53 @@
 
 Version index:
 
+- [2.0.2](#202) — Lock heartbeat resilience, per-workspace lock isolation, baseFiles frozen snapshot
 - [2.0.1](#201) — `dotnet build` support, publish workflow pre-flight checks
 - [2.0.0](#200) — engine refactor (Step pipeline + transition-table state machine)
+
+---
+
+## 2.0.2
+
+### Hardening (Steps 1–3)
+
+- **Task-lock heartbeat renewal, UUID anti-misdelete, AbortSignal propagation**: the lock file becomes single-line JSON (`uuid` / `pid` / `createdAt` / `heartbeatAt`) and the heartbeat renews it atomically (temp file + rename); `release()` compares the UUID before deleting (ABA protection); a lost lock notifies the caller through an `AbortSignal`, which terminates the running test child process and converges to `NEED_HUMAN` (#38).
+- **Workspace hash in the lock path**: `locks/<taskId>-<workspaceHash>.lock`, eliminating the false-positive concurrency rejection when different workspaces reuse the same taskId; `workspaceHash` normalises the path (absolute + separator + lowercase) so different spellings of the same directory produce the same lock path (#39).
+- **baseFiles frozen snapshot plus copy isolation**: the `pipelineState` handed to a Step is a shallow `Object.freeze` snapshot and `baseFiles` is a copy; out-of-bounds assignment throws a `TypeError` (fail-fast), and `.set` / `.delete` on the copy never reach the live state (#40).
+
+### Type hardening (Step 3.5)
+
+- The five array fields of `ReviewState` (`iteratedKeys` / `reviewExcluded` / `truncatedFiles` / `unreviewedFiles` / `lockDigestFiles`) and `PipelineState.finalFiles` are now `readonly string[]`; the duplicate `WriterDelta` definition in `index.ts` is removed and imported from `types.ts` instead (#41).
+
+### Stability fixes
+
+- **The heartbeat now tells a transient I/O conflict apart from real lock loss**: `EPERM` / `EBUSY` / `EACCES` count towards a consecutive-failure tolerance (default limit 3); `ENOENT` / UUID mismatch / parse failure still route to a human immediately; one successful beat clears the counter and records the recovery. This fixes the false "lock lost, human required" verdict on Windows, where AV or the indexer briefly holds a handle and the rename fails (#42).
+
+### CI
+
+- `actions/checkout` and `actions/setup-node` in the `publish` workflow are upgraded to v7, removing the Node 20 runtime deprecation warning (7a8f5dc).
+
+### Known limitations (disclosed honestly; every item is traceable to a PR)
+
+- **`Object.freeze` coverage**: it only covers the snapshot's outer properties and the `baseFiles` copy; the nested arrays in `finalFiles` / `writerDelta` / `review` are still the same instances as the live state at runtime, and their read-only-ness is enforced by the `readonly` types only (#40 / #41).
+- **`workspaceHash` does not call `realpath`**: the production path already forces `fs.realpath` in `prepareWorkspace`; it can only trigger theoretically when calling `apply()` directly and bypassing the plugin with a symlinked path (#39).
+- **Three hash inputs use different styles**: state uses the raw `String(workspaceDir)` / backup uses `path.resolve` / lock uses the normalised form (resolve + separator + lowercase). The three are used independently and never compared, so there is no functional impact today; unifying them is deferred to 2.1.0 (#39).
+- **Type escape hatch at the assembly point**: `(next as any)[key] = ...` in `index.ts` is a deliberate escape hatch; `readonly` does not constrain the engine's internal assembly, by design (#41).
+- **The old lock path is neither read nor cleaned**: `locks/<taskId>.lock` (pre-2.0.2) is no longer read or removed; leftovers block nothing and can be deleted manually (#39).
+
+### Behaviour changes
+
+- A transient I/O conflict in the heartbeat no longer routes to `NEED_HUMAN` immediately: only 3 consecutive failures count as lock loss, and the tolerance window `M × interval` always stays below `ttl` (production: 3 × 2.5min = 7.5min < 10min).
+- 1.x state is incompatible (existing declaration): `WorkflowState.version: 2`, and `load()` throws when `version !== 2`.
+
+### Tests
+
+- 206 regression vectors pass (189 → 206; 17 new: 5 for lock heartbeat / UUID / signal propagation, 4 for per-workspace lock isolation, 5 for the frozen snapshot, and 3 for heartbeat resilience).
+
+### Upgrade notes
+
+- Upgrading 2.0.1 → 2.0.2 carries **no state-migration risk** (`version: 2` is unchanged).
+- Leftover old lock files block no task; to clean them up, delete the `*.lock` files without a workspace hash under `stateDir/locks/`.
 
 ---
 
