@@ -30,6 +30,13 @@ export interface TaskLockOptions {
     now?: () => number;
     uuid?: string;
     pid?: number;
+    /** 测试注入；默认 undefined 时用真实 fs。只注入 beat 路径用到的两个调用。 */
+    fsOverride?: {
+        readFileSync?: typeof fs.readFileSync;
+        renameSync?: typeof fs.renameSync;
+    };
+    /** 连续心跳失败容忍上限，默认 3。约束：必须 ≤3（容忍窗口 M×interval 必须小于 ttl） */
+    maxConsecutiveHeartbeatFailures?: number;
 }
 
 function parseLockRecord(raw: string): LockRecord | null {
@@ -64,6 +71,8 @@ export class TaskLock {
     private readonly now: () => number;
     private readonly pid: number;
     private readonly lockUuid: string;
+    private readonly fsOverride: NonNullable<TaskLockOptions['fsOverride']>;
+    private readonly maxConsecutiveHeartbeatFailures: number;
     private readonly notes: string[] = [];
     private readonly controller = new AbortController();
 
@@ -71,16 +80,27 @@ export class TaskLock {
     private createdAt = 0;
     private heartbeatAt = 0;
     private heartbeatTimer: NodeJS.Timeout | null = null;
+    /** 读失败与写失败共享同一计数器；仅在「读成功 + uuid 匹配 + 写成功」时清零。 */
+    private consecutiveHeartbeatFailures = 0;
 
     constructor(stateDir: string, rawTaskId: string, workspaceRoot: string, options: TaskLockOptions = {}) {
         const safeTaskId = String(rawTaskId).replace(/[^a-zA-Z0-9_\-]/g, '_');
         const wsHash = workspaceHash(workspaceRoot);
+        const maxFailures = options.maxConsecutiveHeartbeatFailures ?? 3;
+        if (!Number.isInteger(maxFailures) || maxFailures < 1) {
+            throw new Error(`[DACW] maxConsecutiveHeartbeatFailures 必须是正整数：${maxFailures}`);
+        }
+        if (maxFailures > 3) {
+            throw new Error(`[DACW] maxConsecutiveHeartbeatFailures 不得超过 3（容忍窗口 ${maxFailures}×interval 会达到或超过 ttl）：${maxFailures}`);
+        }
         this.lockPath = path.join(path.resolve(stateDir), 'locks', `${safeTaskId}-${wsHash}.lock`);
         this.ttlMs = options.ttlMs ?? LOCK_TTL_MS;
         this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? Math.floor(this.ttlMs / 4);
         this.now = options.now ?? Date.now;
         this.lockUuid = options.uuid ?? crypto.randomUUID();
         this.pid = options.pid ?? process.pid;
+        this.fsOverride = options.fsOverride ?? {};
+        this.maxConsecutiveHeartbeatFailures = maxFailures;
     }
 
     get path(): string {
@@ -208,23 +228,51 @@ export class TaskLock {
             this.stopHeartbeat();
             return;
         }
+        const readFile = this.fsOverride.readFileSync ?? fs.readFileSync;
         let raw: string;
         try {
-            raw = fs.readFileSync(this.lockPath, 'utf8');
+            raw = readFile(this.lockPath, 'utf8') as string;
         } catch (e: any) {
-            this.loseLock(`心跳读取锁文件失败：${e?.message ?? String(e)}`);
+            this.handleBeatFailure('读取锁文件失败', e);
             return;
         }
         const record = parseLockRecord(raw);
-        if (!record || record.uuid !== this.lockUuid) {
-            this.loseLock(`锁文件 uuid=${record ? record.uuid : '（无法解析）'} 与自身 ${this.lockUuid} 不一致`);
+        if (!record) {
+            this.loseLock('锁文件内容无法解析（可能已被他人接管）');
+            return;
+        }
+        if (record.uuid !== this.lockUuid) {
+            this.loseLock(`锁文件 uuid=${record.uuid} 与自身 ${this.lockUuid} 不一致`);
             return;
         }
         this.heartbeatAt = this.now();
         try {
             this.writeAtomic(JSON.stringify({ ...record, heartbeatAt: this.heartbeatAt }));
         } catch (e: any) {
-            this.loseLock(`心跳写入失败：${e?.message ?? String(e)}`);
+            this.handleBeatFailure('心跳写入失败', e);
+            return;
+        }
+        if (this.consecutiveHeartbeatFailures > 0) {
+            this.notes.push(`[DACW] 心跳恢复（此前连续失败 ${this.consecutiveHeartbeatFailures} 次）`);
+            this.consecutiveHeartbeatFailures = 0;
+        }
+    }
+
+    /** 瞬时 IO 冲突（EPERM/EBUSY/EACCES）计数容忍；其余错误按真丢失立即 fail-closed。 */
+    private handleBeatFailure(stage: string, error: any): void {
+        const code = String(error?.code ?? 'UNKNOWN');
+        const message = error?.message ?? String(error);
+        if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') {
+            this.loseLock(`${stage}：${message}`);
+            return;
+        }
+        this.consecutiveHeartbeatFailures += 1;
+        const n = this.consecutiveHeartbeatFailures;
+        const max = this.maxConsecutiveHeartbeatFailures;
+        this.notes.push(`[DACW] 心跳连续失败 ${n}/${max}: ${code} ${message}`);
+        if (n >= max) {
+            this.notes.push(`[DACW] 心跳连续失败达到上限 ${max}，判定锁丢失`);
+            this.loseLock(`心跳连续失败 ${n} 次（上限 ${max}）：${code}`);
         }
     }
 
@@ -232,8 +280,9 @@ export class TaskLock {
     private writeAtomic(content: string): void {
         const tmpPath = `${this.lockPath}.hb.${this.lockUuid}.tmp`;
         fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
+        const renameFile = this.fsOverride.renameSync ?? fs.renameSync;
         try {
-            fs.renameSync(tmpPath, this.lockPath);
+            renameFile(tmpPath, this.lockPath);
         } catch (e) {
             try { fs.unlinkSync(tmpPath); } catch { /* 尽力清理 */ }
             throw e;
