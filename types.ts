@@ -126,6 +126,8 @@ export interface StepContext {
     round: number;
     feedback: string | null;
     pipelineState: Readonly<PipelineState>;
+    /** 任务锁存续信号：锁丢失即 abort，供 runner 终止子进程；@transient，绝不进入 WorkflowState。 */
+    lockSignal: AbortSignal;
     host: StepHost;
 }
 

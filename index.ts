@@ -15,7 +15,7 @@ import { Runner, sniffTestCommand } from './core/runner';
 import { StateManager } from './core/state_manager';
 import type { StateChecksumFn, WorkflowState } from './core/state_manager';
 import type { PipelineState, ReasonCode, State, StepContext, StepHost, StepOutput, StepResult, TransitionEvent, TransitionListener } from './types';
-import { TaskLock } from './core/lock';
+import { LockLostError, TaskLock } from './core/lock';
 import { DEFAULT_SANDBOX_CONFIG, buildSandboxConsentRequest, describePolicy, detectDocker, normalizeSandboxConfig, resolveExecutionPolicy } from './infra/sandbox';
 import type { ExecutionPolicy, SandboxConfig, SandboxConsentRequest, SandboxConsentResult } from './infra/sandbox';
 import { scanWriterOutputForSecrets } from './infra/secrets';
@@ -546,6 +546,7 @@ function makeStepContext(run: RunContext): StepContext {
         round: run.state.round,
         feedback: run.state.feedback,
         pipelineState: run.pipeline,
+        lockSignal: run.lock ? run.lock.signal : new AbortController().signal,
         host: run.host,
     };
 }
@@ -593,25 +594,41 @@ function regulateNext(run: RunContext, from: State, result: StepResult, next: St
     return next;
 }
 
+/**
+ * 锁丢失判定：本类实例、跨 realm 的同名错误，或 AbortError 且 cause 为锁丢失
+ * （子进程被 abort 时 Node 常把中止包成 AbortError）。
+ */
+function isLockLostError(error: unknown): boolean {
+    if (error instanceof LockLostError) return true;
+    if (error === null || typeof error !== 'object') return false;
+    const e = error as { name?: unknown; cause?: { name?: unknown } | null };
+    if (e.name === 'LockLostError') return true;
+    return e.name === 'AbortError' && e.cause?.name === 'LockLostError';
+}
+
+/** 终止收敛：把 pipeline 与 state 一并落到 NEED_HUMAN；state 写盘失败不覆盖主干结果。 */
+async function convergeToNeedHuman(run: RunContext, message: string): Promise<void> {
+    run.pipeline.success = false;
+    run.pipeline.resultMessage = message;
+    run.state.currentState = 'NEED_HUMAN';
+    run.state.status = 'NEED_HUMAN';
+    run.state.phase = 'terminal';
+    run.state.lastError = message;
+    try {
+        await run.stateManager.update((s: any) => {
+            s.status = 'NEED_HUMAN';
+            s.currentState = 'NEED_HUMAN';
+            s.phase = 'terminal';
+            s.lastError = message;
+        });
+    } catch { }
+}
+
 export async function runStateMachine(run: RunContext): Promise<void> {
     try {
     while (run.state.currentState !== 'NEED_HUMAN') {
         if (run.state.corruptionFlags?.length) {
-            const message = `状态文件损坏（flags: ${run.state.corruptionFlags.join(', ')}），需人工介入`;
-            run.pipeline.success = false;
-            run.pipeline.resultMessage = message;
-            run.state.currentState = 'NEED_HUMAN';
-            run.state.status = 'NEED_HUMAN';
-            run.state.phase = 'terminal';
-            run.state.lastError = message;
-            try {
-                await run.stateManager.update((s: any) => {
-                    s.status = 'NEED_HUMAN';
-                    s.currentState = 'NEED_HUMAN';
-                    s.phase = 'terminal';
-                    s.lastError = message;
-                });
-            } catch { }
+            await convergeToNeedHuman(run, `状态文件损坏（flags: ${run.state.corruptionFlags.join(', ')}），需人工介入`);
             break;
         }
         const from = run.state.currentState;
@@ -630,6 +647,10 @@ export async function runStateMachine(run: RunContext): Promise<void> {
         run.state.currentState = next;
         emitTransition({ from, event: result.reasonCode, to: next }, run.listeners);
     }
+    } catch (error: unknown) {
+        // 锁丢失 = 本次运行的隔离前提已失效：不重跑、不续跑，直接收敛到 NEED_HUMAN。
+        if (!isLockLostError(error)) throw error;
+        await convergeToNeedHuman(run, `任务锁已丢失（${(error as Error).message}），测试进程已终止，需人工介入`);
     } finally {
         run.lock?.release();
     }
