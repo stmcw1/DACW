@@ -3279,4 +3279,92 @@ await ta('2.0.2-14 mergeAndRebuild 接收冻结 PipelineState 仍可重建（{..
     assert.equal(next.baseFiles.get('main.js'), 'x');
 });
 
+// ===== 2.0.2 锁心跳韧性：瞬时 IO 冲突容忍（方案 B）=====
+
+const fakeRecord = (uuid) => JSON.stringify({ uuid, pid: process.pid, createdAt: Date.now(), heartbeatAt: Date.now() });
+const eperm = () => { const e = new Error('EPERM: operation not permitted, rename'); e.code = 'EPERM'; return e; };
+
+await ta('2.0.2-15 心跳韧性：rename 连续失败 2 次后成功 → 锁不丢', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-lk-hbres-'));
+    const stateDir = path.join(base, 'state');
+    const ws = path.join(base, 'ws');
+    const fsSync = await import('node:fs');
+    let renameCalls = 0;
+    const lock = new TaskLock(stateDir, 'hb-res', ws, {
+        uuid: 'uuid-RES',
+        ttlMs: 120,
+        heartbeatIntervalMs: 20,
+        fsOverride: {
+            readFileSync: () => fakeRecord('uuid-RES'),
+            renameSync: (from, to) => {
+                renameCalls += 1;
+                if (renameCalls <= 2) throw eperm();
+                fsSync.renameSync(from, to);
+            },
+        },
+    });
+    try {
+        lock.acquire();
+        await sleepMs(140);
+        assert.equal(lock.signal.aborted, false, JSON.stringify(lock.diagnostics));
+        assert.ok(lock.diagnostics.some((n) => n.includes('心跳连续失败 1/3')), JSON.stringify(lock.diagnostics));
+        assert.ok(lock.diagnostics.some((n) => n.includes('心跳连续失败 2/3')), JSON.stringify(lock.diagnostics));
+        assert.ok(lock.diagnostics.some((n) => n.includes('心跳恢复（此前连续失败 2 次）')), JSON.stringify(lock.diagnostics));
+        assert.equal(lock.diagnostics.filter((n) => n.includes('达到上限')).length, 0);
+    } finally {
+        lock.release();
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('2.0.2-16 心跳韧性：rename 连续失败 3 次 → 判定锁丢失', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-lk-hblost-'));
+    const stateDir = path.join(base, 'state');
+    const ws = path.join(base, 'ws');
+    const lock = new TaskLock(stateDir, 'hb-lost', ws, {
+        uuid: 'uuid-LOST',
+        ttlMs: 160,
+        heartbeatIntervalMs: 20,
+        fsOverride: {
+            readFileSync: () => fakeRecord('uuid-LOST'),
+            renameSync: () => { throw eperm(); },
+        },
+    });
+    try {
+        lock.acquire();
+        await sleepMs(140);
+        assert.equal(lock.signal.aborted, true, JSON.stringify(lock.diagnostics));
+        assert.ok(lock.signal.reason instanceof LockLostError, String(lock.signal.reason));
+        assert.equal(lock.diagnostics.filter((n) => /心跳连续失败 \d+\/3: EPERM/.test(n)).length, 3, JSON.stringify(lock.diagnostics));
+        assert.equal(lock.diagnostics.filter((n) => n.includes('心跳连续失败达到上限 3')).length, 1, JSON.stringify(lock.diagnostics));
+    } finally {
+        lock.release();
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
+await ta('2.0.2-17 心跳韧性：uuid 不匹配立即判定丢失（不计数）', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-lk-hbuuid-'));
+    const stateDir = path.join(base, 'state');
+    const ws = path.join(base, 'ws');
+    const lock = new TaskLock(stateDir, 'hb-uuid', ws, {
+        uuid: 'uuid-MINE',
+        ttlMs: 160,
+        heartbeatIntervalMs: 20,
+        fsOverride: {
+            readFileSync: () => fakeRecord('other-uuid'),
+        },
+    });
+    try {
+        lock.acquire();
+        await sleepMs(80);
+        assert.equal(lock.signal.aborted, true, JSON.stringify(lock.diagnostics));
+        assert.ok(lock.signal.reason instanceof LockLostError, String(lock.signal.reason));
+        assert.equal(lock.diagnostics.some((n) => n.includes('心跳连续失败')), false, JSON.stringify(lock.diagnostics));
+    } finally {
+        lock.release();
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
 console.log(`\n结果：${pass} 通过，${fail} 失败`);process.exit(fail > 0 ? 1 : 0);
