@@ -693,7 +693,7 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
     const STATE_DIR = options.stateDir ?? path.join(os.tmpdir(), 'dacw-state');
     const stateManager = new StateManager(STATE_DIR, rawTaskId, workspaceDir, options.stateChecksumFn ?? undefined);
     const conversation: ConversationOps = NOOP_CONVERSATION;
-    const lock = new TaskLock(STATE_DIR, rawTaskId);
+    const lock = new TaskLock(STATE_DIR, rawTaskId, workspaceDir);
     lock.acquire();
     // 崩溃恢复：已存在的 running 态不重跑，标记 corruptionFlags 后由主干直接转 NEED_HUMAN。
     let resumed: WorkflowState | null;

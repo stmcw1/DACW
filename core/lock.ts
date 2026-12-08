@@ -45,6 +45,15 @@ function parseLockRecord(raw: string): LockRecord | null {
 }
 
 /**
+ * 工作区身份哈希：锁文件名带 workspace 哈希，避免不同工作区复用同名 taskId 被误判并发。
+ * 归一化（绝对化 + 分隔符统一 + 小写）保证同一目录的不同写法得到同一哈希。
+ */
+function workspaceHash(workspaceRoot: string): string {
+    const normalized = path.resolve(workspaceRoot).replace(/\\/g, '/').toLowerCase();
+    return crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 8);
+}
+
+/**
  * 跨进程任务锁：UUID 标识持有者，心跳续期，release 前比对 UUID 防 ABA 误删。
  * 锁丢失通过 AbortSignal 通知外层，由外层终止在跑的子进程并收敛到 NEED_HUMAN。
  */
@@ -63,9 +72,10 @@ export class TaskLock {
     private heartbeatAt = 0;
     private heartbeatTimer: NodeJS.Timeout | null = null;
 
-    constructor(stateDir: string, rawTaskId: string, options: TaskLockOptions = {}) {
+    constructor(stateDir: string, rawTaskId: string, workspaceRoot: string, options: TaskLockOptions = {}) {
         const safeTaskId = String(rawTaskId).replace(/[^a-zA-Z0-9_\-]/g, '_');
-        this.lockPath = path.join(path.resolve(stateDir), 'locks', `${safeTaskId}.lock`);
+        const wsHash = workspaceHash(workspaceRoot);
+        this.lockPath = path.join(path.resolve(stateDir), 'locks', `${safeTaskId}-${wsHash}.lock`);
         this.ttlMs = options.ttlMs ?? LOCK_TTL_MS;
         this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? Math.floor(this.ttlMs / 4);
         this.now = options.now ?? Date.now;
