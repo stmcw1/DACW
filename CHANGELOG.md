@@ -4,8 +4,53 @@
 
 版本索引：
 
+- [2.0.2](#202) — 锁心跳韧性、锁按 workspace 隔离、baseFiles 冻结快照
 - [2.0.1](#201) — `dotnet build` 支持、发布工作流前置校验
 - [2.0.0](#200) — engine 重构（Step 流水线 + 迁移表状态机）
+
+---
+
+## 2.0.2
+
+### 底层加固（Step 1–3）
+
+- **任务锁心跳续期、UUID 防误删、AbortSignal 穿透**：锁文件改为单行 JSON（`uuid` / `pid` / `createdAt` / `heartbeatAt`），心跳用「临时文件 + rename」原子续期；`release()` 先比对 UUID 再删除（防 ABA 误删）；锁丢失经 `AbortSignal` 通知外层，终止在跑的测试子进程并收敛到 `NEED_HUMAN`（#38）。
+- **锁路径加 workspace 哈希**：`locks/<taskId>-<workspaceHash>.lock`，消除「不同工作区复用同名 taskId → 误判并发」的假阳性拒绝；`workspaceHash` 归一化（绝对化 + 分隔符统一 + 小写），同一目录的不同写法得到同一锁路径（#39）。
+- **baseFiles 冻结快照 + 副本隔离**：交给 Step 的 `pipelineState` 是 `Object.freeze` 的浅快照，`baseFiles` 为副本；越界赋值抛 `TypeError`（fail-fast），对副本的 `.set` / `.delete` 不落入主状态（#40）。
+
+### 类型强化（Step 3.5）
+
+- `ReviewState` 的 5 个数组字段（`iteratedKeys` / `reviewExcluded` / `truncatedFiles` / `unreviewedFiles` / `lockDigestFiles`）与 `PipelineState.finalFiles` 只读化（`readonly string[]`）；清理 `index.ts` 中重复的 `WriterDelta` 定义，统一从 `types.ts` 引入（#41）。
+
+### 稳定性修复
+
+- **心跳区分瞬时 IO 冲突与真丢失**：`EPERM` / `EBUSY` / `EACCES` 计入「连续失败」容忍（默认上限 3）；`ENOENT` / uuid 不匹配 / parse 失败仍立即转人工；成功一次即清零并记录恢复。修复 Windows 下 AV / 索引器持句柄导致 rename 瞬时失败 → 误报「锁丢失、需人工介入」的问题（#42）。
+
+### CI
+
+- `publish` workflow 的 `actions/checkout` 与 `actions/setup-node` 升级到 v7，消除 Node 20 运行时弃用告警（7a8f5dc）。
+
+### 已知限制（诚实披露，均有 PR 留痕）
+
+- **`Object.freeze` 覆盖面**：只覆盖快照外层属性 + `baseFiles` 副本；`finalFiles` / `writerDelta` / `review` 的嵌套数组运行时仍与主状态同实例，只读性由类型层 `readonly` 约束（#40 / #41）。
+- **`workspaceHash` 不做 `realpath`**：生产路径经 `prepareWorkspace` 已强制 `fs.realpath`；仅「绕过插件直调 `apply()` + 传入符号链接路径」时理论可触发（#39）。
+- **三处哈希输入风格不统一**：state 用 `String(workspaceDir)` 原值 / backup 用 `path.resolve` / lock 用归一化（resolve + 分隔符 + 小写）。三者独立使用、互不比对，当前无功能影响，统一延后至 2.1.0（#39）。
+- **装配点类型逃逸**：`index.ts` 的 `(next as any)[key] = ...` 为刻意逃逸，`readonly` 不约束引擎内部装配，符合设计（#41）。
+- **旧锁路径不读不清理**：`locks/<taskId>.lock`（2.0.2 之前）不再被读取或清理，残留不阻塞任何任务，可手动删除（#39）。
+
+### 行为变化
+
+- 心跳遇到瞬时 IO 冲突不再立即转 `NEED_HUMAN`：连续 3 次失败才判丢失，容忍窗口 `M × interval` 恒小于 `ttl`（生产 3 × 2.5min = 7.5min < 10min）。
+- 1.x state 不兼容（既有声明）：`WorkflowState.version: 2`，`load()` 遇到 `version !== 2` 直接抛错。
+
+### 测试
+
+- 206 项回归自测通过（189 → 206，新增 17 项：锁心跳 / UUID / 信号穿透 5、workspace 锁隔离 4、冻结快照 5、心跳韧性 3）。
+
+### 升级提示
+
+- 2.0.1 → 2.0.2 **无 state 迁移风险**（`version: 2` 不变）。
+- 旧锁文件残留不阻塞任何任务；如需清理，删除 `stateDir/locks/` 下不带 workspace 哈希的 `*.lock` 即可。
 
 ---
 
