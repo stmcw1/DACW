@@ -134,6 +134,19 @@ config:
 
 解析失败即 fail-closed，不会静默换用其他模型。本地模型可通过 DSH Custom model API（`@deepseek-ai/dsh-llm-pi-ai`）接入 Ollama / LM Studio / vLLM，配置成 `provider/model` 即可；本地小模型能力较弱，fail-closed 转人工会更频繁，属预期行为。
 
+### 状态目录（stateDir）
+
+状态文件、跨进程锁与回滚备份都落在同一个 `stateDir` 下。默认 `os.tmpdir()/dacw-state`，**跨 workspace 共用同一目录**，靠文件名与锁名里的 workspace 哈希隔离；需要集中审计、或避免系统临时目录被清理时，建议显式配成绝对路径。
+
+```yaml
+config:
+  stateDir: /var/lib/dacw-state   # 省略 = os.tmpdir()/dacw-state
+```
+
+- 相对路径以 `process.cwd()` 为基准解析；宿主工作目录可变时可能落到不同位置，**建议写绝对路径**。
+- 目录布局：`state_<taskId>_<workspaceHash>.json`（状态）、`locks/<taskId>-<workspaceHash>.lock`（跨进程锁）、`backup/<workspaceHash>/`（非 git 工作区的回滚备份）。
+- `stateDir` 不得位于 workspace 内：回滚备份会递归包含自身，捕获回滚点时会直接拒绝。
+
 ## 安全
 
 - **默认 `host` 无隔离**：测试以宿主用户权限运行写手产出的任意代码（含 `package.json` 的 test/pretest 脚本），结果标注【安全降级】/红色警告；仅在专用或一次性环境、最小权限账号下使用。
@@ -154,7 +167,7 @@ node selftest.mjs     # 提交前请执行 build + selftest
 
 结构：`plugin.ts`（Host 半边）、`index.ts`（协调器）、`core/`（状态/锁/运行机）、`workspace/`（文件系统/回滚/标记）、`infra/`（沙箱/秘密检测）、`steps/`（10 个 Step + shared）；配置默认值见 `DEFAULT_PLUGIN_CONFIG`（`plugin.ts`）与 `DEFAULT_SANDBOX_CONFIG`（`infra/sandbox.ts`），`cordis.patch.yml` 可逐项覆盖。
 
-实验性开发者预览（当前发布 `v2.0.1`，bundle `@stmcw1/dacw`）：接口与行为可能变化；`v2.0.0` 为 engine 重构（Step 流水线 + 迁移表状态机），不兼容 1.x state，旧任务需用 2.x 重跑。
+实验性开发者预览（当前发布 `v2.0.2`，bundle `@stmcw1/dacw`）：接口与行为可能变化；`v2.0.0` 为 engine 重构（Step 流水线 + 迁移表状态机），不兼容 1.x state，旧任务需用 2.x 重跑。
 
 ## 许可证
 
