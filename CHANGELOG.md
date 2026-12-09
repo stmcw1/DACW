@@ -25,6 +25,7 @@
 ### 稳定性修复
 
 - **心跳区分瞬时 IO 冲突与真丢失**：`EPERM` / `EBUSY` / `EACCES` 计入「连续失败」容忍（默认上限 3）；`ENOENT` / uuid 不匹配 / parse 失败仍立即转人工；成功一次即清零并记录恢复。修复 Windows 下 AV / 索引器持句柄导致 rename 瞬时失败 → 误报「锁丢失、需人工介入」的问题（#42）。
+- **终态复用 task_id 的返回文案**：任务进入终态（`NEED_HUMAN`）后，用同一 `task_id` + 同一 workspace 重跑，原先返回误导性的 `pipeline 实现缺陷`，并把实际可用的回滚报成「不可用」。现改为明确提示「任务 X 已结束（终态 NEED_HUMAN），如需重跑请使用新的 task_id 或 workspace」，并按持久化的回滚点恢复 `rollback_available`（#45）。
 
 ### CI
 
@@ -41,16 +42,19 @@
 ### 行为变化
 
 - 心跳遇到瞬时 IO 冲突不再立即转 `NEED_HUMAN`：连续 3 次失败才判丢失，容忍窗口 `M × interval` 恒小于 `ttl`（生产 3 × 2.5min = 7.5min < 10min）。
+- **锁的并发语义分两层**：同一 Harness 进程内，同 workspace 的任务经 `workspaceLocks` **串行排队**（不会报并发冲突）；`locks/<taskId>-<workspaceHash>.lock` 的 fail-closed 冲突只发生在**跨进程**（两个 Harness 实例、或 CLI + UI）。单进程内同 workspace 同 taskId 重复提交时，第二次会等第一次结束后命中终态，返回「已结束」提示。
+- **终态不再重跑**：`task_id` + workspace 已处于终态时，不执行任何 Step，直接返回「已结束」提示（此前返回 `pipeline 实现缺陷`）。
 - 1.x state 不兼容（既有声明）：`WorkflowState.version: 2`，`load()` 遇到 `version !== 2` 直接抛错。
 
 ### 测试
 
-- 206 项回归自测通过（189 → 206，新增 17 项：锁心跳 / UUID / 信号穿透 5、workspace 锁隔离 4、冻结快照 5、心跳韧性 3）。
+- 207 项回归自测通过（189 → 207，新增 18 项：锁心跳 / UUID / 信号穿透 5、workspace 锁隔离 4、冻结快照 5、心跳韧性 3、终态恢复 1）。
 
 ### 升级提示
 
 - 2.0.1 → 2.0.2 **无 state 迁移风险**（`version: 2` 不变）。
 - 旧锁文件残留不阻塞任何任务；如需清理，删除 `stateDir/locks/` 下不带 workspace 哈希的 `*.lock` 即可。
+- **升级陷阱（DSH 插件管理器行为，非 DACW 缺陷）**：DSH 的 `remove_bundle` 会在 profile 的 `cordis.patch.yml` 写入 `- id: dacw` / `disabled: true`，随后的 `install_bundle` **只替换包、不会清除这一行**。若升级后插件「已安装但不加载」（`dacw_run` / `dacw_rollback` 工具未注册），删除这两行或改为 `disabled: false`，再重启 Harness。该行由 DSH 插件管理器维护，DACW 侧无法探测或修正。
 
 ---
 
