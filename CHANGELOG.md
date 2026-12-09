@@ -54,7 +54,7 @@
 
 - 2.0.1 → 2.0.2 **无 state 迁移风险**（`version: 2` 不变）。
 - 旧锁文件残留不阻塞任何任务；如需清理，删除 `stateDir/locks/` 下不带 workspace 哈希的 `*.lock` 即可。
-- **升级陷阱（插件管理器）**：`remove_bundle` 会在 profile 的 `cordis.patch.yml` 写入 `- id: dacw` / `disabled: true`，随后的 `install_bundle` **只替换包、不会清除这一行**。若升级后插件「已安装但不加载」（`dacw_run` / `dacw_rollback` 工具未注册），删除这两行或改为 `disabled: false`，再重启 Harness。
+- **升级陷阱（DSH 插件管理器行为，非 DACW 缺陷）**：DSH 的 `remove_bundle` 会在 profile 的 `cordis.patch.yml` 写入 `- id: dacw` / `disabled: true`，随后的 `install_bundle` **只替换包、不会清除这一行**。若升级后插件「已安装但不加载」（`dacw_run` / `dacw_rollback` 工具未注册），删除这两行或改为 `disabled: false`，再重启 Harness。该行由 DSH 插件管理器维护，DACW 侧无法探测或修正。
 
 ---
 

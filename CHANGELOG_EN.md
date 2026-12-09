@@ -54,7 +54,7 @@ Version index:
 
 - Upgrading 2.0.1 → 2.0.2 carries **no state-migration risk** (`version: 2` is unchanged).
 - Leftover old lock files block no task; to clean them up, delete the `*.lock` files without a workspace hash under `stateDir/locks/`.
-- **Upgrade trap (plugin manager)**: `remove_bundle` writes `- id: dacw` / `disabled: true` into the profile's `cordis.patch.yml`, and the following `install_bundle` **only replaces the package and does not clear that row**. If the plugin is "installed but not loading" (the `dacw_run` / `dacw_rollback` tools are missing) after an upgrade, delete those two lines or set `disabled: false`, then restart the Harness.
+- **Upgrade trap (DSH plugin-manager behavior, not a DACW defect)**: DSH's `remove_bundle` writes `- id: dacw` / `disabled: true` into the profile's `cordis.patch.yml`, and the following `install_bundle` **only replaces the package and does not clear that row**. If the plugin is "installed but not loading" (the `dacw_run` / `dacw_rollback` tools are missing) after an upgrade, delete those two lines or set `disabled: false`, then restart the Harness. That row is maintained by the DSH plugin manager; DACW cannot detect or fix it.
 
 ---
 

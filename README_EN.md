@@ -61,7 +61,7 @@ In the DSH plugin manager run `install_bundle` with the tarball's absolute path 
 
 Upgrade: edit sources → `node build.mjs` → `npm pack` → `remove_bundle` → `install_bundle` the same tarball → restart the Harness.
 
-> **Upgrade trap**: `remove_bundle` leaves `- id: dacw` / `disabled: true` in the profile's `cordis.patch.yml`, and `install_bundle` **only replaces the package — it does not clear that row**. If the plugin is "installed but not loading" after an upgrade (the `dacw_run` / `dacw_rollback` tools are missing), delete those two lines or set `disabled: false`, then restart the Harness.
+> **Upgrade trap (DSH plugin-manager behavior, not a DACW defect)**: DSH's `remove_bundle` leaves `- id: dacw` / `disabled: true` in the profile's `cordis.patch.yml`, and `install_bundle` **only replaces the package — it does not clear that row**. If the plugin is "installed but not loading" after an upgrade (the `dacw_run` / `dacw_rollback` tools are missing), delete those two lines or set `disabled: false`, then restart the Harness.
 
 ## Usage
 

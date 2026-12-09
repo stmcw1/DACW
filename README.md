@@ -61,7 +61,7 @@ npm pack --pack-destination ../dacw-pack    # 生成安装产物
 
 升级：改代码 → `node build.mjs` → `npm pack` → `remove_bundle` → `install_bundle` 同一 tarball → 重启 Harness。
 
-> **升级陷阱**：`remove_bundle` 会在 profile 的 `cordis.patch.yml` 留下 `- id: dacw` / `disabled: true`；`install_bundle` 只替换包、**不会清除该行**。若升级后插件「已安装但不加载」（`dacw_run` / `dacw_rollback` 工具不存在），删掉这两行或改成 `disabled: false`，再重启 Harness。
+> **升级陷阱（DSH 插件管理器行为，非 DACW 缺陷）**：DSH 的 `remove_bundle` 会在 profile 的 `cordis.patch.yml` 留下 `- id: dacw` / `disabled: true`；`install_bundle` 只替换包、**不会清除该行**。若升级后插件「已安装但不加载」（`dacw_run` / `dacw_rollback` 工具不存在），删掉这两行或改成 `disabled: false`，再重启 Harness。
 
 ## 使用
 
