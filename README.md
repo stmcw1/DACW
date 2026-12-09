@@ -57,9 +57,11 @@ node selftest.mjs                           # 回归自测
 npm pack --pack-destination ../dacw-pack    # 生成安装产物
 ```
 
-在 DSH 插件管理器中执行 `install_bundle`，target 填 tarball 的绝对路径并加 `file:` 前缀（例如 `file:/absolute/path/to/stmcw1-dacw-2.0.0.tgz`）。安装后向 profile 插入 Host 行 `dacw`（bundle 包名 `@stmcw1/dacw`）。**不要用目录路径安装**——会绕过 `files` 白名单，把源码、测试与构建脚本一并装进 profile。
+在 DSH 插件管理器中执行 `install_bundle`，target 填 tarball 的绝对路径并加 `file:` 前缀（例如 `file:/absolute/path/to/stmcw1-dacw-2.0.2.tgz`）。安装后向 profile 插入 Host 行 `dacw`（bundle 包名 `@stmcw1/dacw`）。**不要用目录路径安装**——会绕过 `files` 白名单，把源码、测试与构建脚本一并装进 profile。
 
 升级：改代码 → `node build.mjs` → `npm pack` → `remove_bundle` → `install_bundle` 同一 tarball → 重启 Harness。
+
+> **升级陷阱（DSH 插件管理器行为，非 DACW 缺陷）**：DSH 的 `remove_bundle` 会在 profile 的 `cordis.patch.yml` 留下 `- id: dacw` / `disabled: true`；`install_bundle` 只替换包、**不会清除该行**。若升级后插件「已安装但不加载」（`dacw_run` / `dacw_rollback` 工具不存在），删掉这两行或改成 `disabled: false`，再重启 Harness。
 
 ## 使用
 

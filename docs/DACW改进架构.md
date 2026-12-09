@@ -91,6 +91,7 @@ Step 执行
 
 - **跨进程锁**：`TaskLock`，路径 `stateDir/locks/{sanitizedTaskId}.lock`，`fs.openSync(..., 'wx')`；已存在且未过期 → fail-closed。`runStateMachine` 的 `finally` 释放。
 - **TTL 兜底**：锁 mtime 超过 10 分钟视为残留，允许覆盖。
+- **2.0.2 变更**：锁路径改为 `stateDir/locks/<taskId>-<workspaceHash>.lock`（含 workspace 哈希）；锁文件改为单行 JSON（`uuid` / `pid` / `createdAt` / `heartbeatAt`），每 `ttl/4` 心跳续期；残留判定改为 `now - heartbeatAt > ttl`；`release()` 先比对 UUID 再删除；瞬时 IO 冲突（`EPERM` / `EBUSY` / `EACCES`）连续 3 次才判丢失。
 - **旁路事件**：`emitTransition({from, event, to}, listeners)`；每个 listener 单独 try/catch，异常不影响主干 success。
 - **崩溃恢复**：启动时 `load()` 已有 state；若 `phase === 'running'`，追加 `corruptionFlags: ['crash_during_running']`，直接转 `NEED_HUMAN`，不重跑。
 - 进程内仍保留按 workspace 的串行锁；与跨进程 `TaskLock` 两层并存。
@@ -145,7 +146,7 @@ v10 P4 要求 `phase: 'running'` 重启转 `NEED_HUMAN`，但未写识别位置�
 | `resultMessage` 输出禁写 | output 中永远禁止 `success`/`resultMessage` | HUMAN_GATE 也只能通过 `StepResult.message` |
 | merge 失败 | 直接抛错走 FATAL，不回边重写 | 保持既有行为 |
 | 锁残留 | 进程强杀/`unlink` 失败会留下锁文件 | 依赖 10 分钟 TTL 覆盖；期间同任务会 fail-closed |
-| 锁路径不含 workspace hash | 路径为 `{sanitizedTaskId}.lock` | 同 stateDir 下不同工作区复用同名 taskId 会误判并发 |
+| 锁路径不含 workspace hash | 路径为 `{sanitizedTaskId}.lock` | 同 stateDir 下不同工作区复用同名 taskId 会误判并发。**2.0.2 已修复**：路径改为 `<taskId>-<workspaceHash>.lock` |
 | 对象只读 | `mergeAndRebuild` 只做浅拷贝；无 lint 规则 | `runner`/`baseFiles` 内部状态无自动拦截；测试只能断言顶层重建 |
 | Step 注册表私有 | `STEP_REGISTRY` 未导出，`runStateMachine` 不可注入 mock | 迁移表通过 `nextStateFor` 全量断言 + 单 Step 单测覆盖，非「Mock 全部 Step 跑循环」 |
 | SNAPSHOT_FAILED | 两条子因现在写 `diagnostics.detail` 区分 | 已从妥协转为实现 |

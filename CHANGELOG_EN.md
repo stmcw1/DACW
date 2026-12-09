@@ -25,6 +25,7 @@ Version index:
 ### Stability fixes
 
 - **The heartbeat now tells a transient I/O conflict apart from real lock loss**: `EPERM` / `EBUSY` / `EACCES` count towards a consecutive-failure tolerance (default limit 3); `ENOENT` / UUID mismatch / parse failure still route to a human immediately; one successful beat clears the counter and records the recovery. This fixes the false "lock lost, human required" verdict on Windows, where AV or the indexer briefly holds a handle and the rename fails (#42).
+- **Message when a finished task_id is reused**: after a task reaches a terminal state (`NEED_HUMAN`), re-running the same `task_id` in the same workspace used to return the misleading `pipeline 实现缺陷` and report the actually-available rollback as unavailable. It now says "task X has finished (terminal NEED_HUMAN); use a new task_id or workspace to re-run" and restores `rollback_available` from the persisted rollback point (#45).
 
 ### CI
 
@@ -41,16 +42,19 @@ Version index:
 ### Behaviour changes
 
 - A transient I/O conflict in the heartbeat no longer routes to `NEED_HUMAN` immediately: only 3 consecutive failures count as lock loss, and the tolerance window `M × interval` always stays below `ttl` (production: 3 × 2.5min = 7.5min < 10min).
+- **Lock concurrency has two layers**: within one Harness process, tasks on the same workspace are **queued** by `workspaceLocks` (no concurrency error); the fail-closed conflict from `locks/<taskId>-<workspaceHash>.lock` only happens **across processes** (two Harness instances, or CLI + UI). Submitting the same workspace + task_id twice in one process makes the second call wait for the first and then return the "finished" message.
+- **A terminal task is not re-run**: when `task_id` + workspace is already terminal, no Step executes and the "finished" message is returned directly (previously `pipeline 实现缺陷`).
 - 1.x state is incompatible (existing declaration): `WorkflowState.version: 2`, and `load()` throws when `version !== 2`.
 
 ### Tests
 
-- 206 regression vectors pass (189 → 206; 17 new: 5 for lock heartbeat / UUID / signal propagation, 4 for per-workspace lock isolation, 5 for the frozen snapshot, and 3 for heartbeat resilience).
+- 207 regression vectors pass (189 → 207; 18 new: 5 for lock heartbeat / UUID / signal propagation, 4 for per-workspace lock isolation, 5 for the frozen snapshot, 3 for heartbeat resilience, and 1 for terminal recovery).
 
 ### Upgrade notes
 
 - Upgrading 2.0.1 → 2.0.2 carries **no state-migration risk** (`version: 2` is unchanged).
 - Leftover old lock files block no task; to clean them up, delete the `*.lock` files without a workspace hash under `stateDir/locks/`.
+- **Upgrade trap (DSH plugin-manager behavior, not a DACW defect)**: DSH's `remove_bundle` writes `- id: dacw` / `disabled: true` into the profile's `cordis.patch.yml`, and the following `install_bundle` **only replaces the package and does not clear that row**. If the plugin is "installed but not loading" (the `dacw_run` / `dacw_rollback` tools are missing) after an upgrade, delete those two lines or set `disabled: false`, then restart the Harness. That row is maintained by the DSH plugin manager; DACW cannot detect or fix it.
 
 ---
 

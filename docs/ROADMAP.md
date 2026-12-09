@@ -48,7 +48,7 @@
 - [x] 子代理零工具：写手/审查者运行在 persona-only 零工具 preset。审查者为独立子代理会话，输出结构化 `{"verdict":"PASS"}` / `{"verdict":"REJECTED","reasons":[...]}`，engine 侧 `parseReviewVerdict` 解析；解析失败按 REJECTED 打回重写。
 - [x] 秘密管控：API key 不进上下文、不写进代码、不被命令输出回显。
 - [x] 敏感文件默认不进上下文（`.env`、凭证等）。
-- [x] 测试门禁：未通过测试不允许标记完成（.NET 工程为 `dotnet build` 编译门禁，非行为测试）。**残余风险：无标记文件时按 `test_*.py` / `*_test.py` / `test.js` 推断；仍无法确定则 fail-closed 明确报错，不回退 `npm run test`（见 §4b）。pytest/cargo/go 工具链需宿主预装。**
+- [x] 测试门禁：未通过测试不允许标记完成（.NET 工程为 `dotnet build` 编译门禁，非行为测试）。**残余风险：无标记文件时按 `test_*.py` / `*_test.py` / `test.js` 推断；仍无法确定则 fail-closed 明确报错，不回退 `npm run test`（2.0.0 起）。pytest/cargo/go 工具链需宿主预装。**
 - [x] 人工合入底线：默认不自动合入主分支。
 - [x] 基础本地审计日志与模型路由可见。
 - [x] 回滚（人工触发）：git 工作区返回回滚指令（不执行 git 命令）；非 git 工作区从备份恢复。**workspace 模式需交互确认或 DACW_ROLLBACK_TOKEN。** 地基文件快照：`captureRollbackPoint` 记录任务开始时根级地基文件快照 `foundationAtStart`，`rollbackTask` 三态清理。
@@ -62,9 +62,17 @@
 - [x] 迁移表 + 36 行瘦主干；`success` 仅 `HUMAN_GATE + OK`。
 - [x] 严格持久化边界：`convertToWorkflowState` 只映射 `baseFiles → writtenFiles`。
 - [x] 崩溃恢复：`phase: 'running'` 残留直接转 `NEED_HUMAN`，不重跑。
-- [x] 跨进程 `O_EXCL` 锁（`stateDir/locks/`）+ 10 分钟 TTL 兜底。
+- [x] 跨进程 `O_EXCL` 锁（`stateDir/locks/`）+ 10 分钟 TTL 兜底。（2.0.2 升级为心跳续期 + workspace 哈希，见 §1c）
 - [x] 旁路事件 `emitTransition`（订阅者异常不影响主干）。
 - [x] 测试命令探测：无标记文件时按 `test_*.py` / `*_test.py` / `test.js` 特征推断；仍无法确定则明确 fail-closed，不回退 `npm run test`。
+
+### 1c. 2.0.2 加固（✅ 已完成）
+- [x] **锁心跳续期 + UUID 防误删**：锁文件改为单行 JSON（`uuid` / `pid` / `createdAt` / `heartbeatAt`），心跳每 `ttl/4` 以「临时文件 + rename」原子续期；`release()` 先比 UUID 再删除（防 ABA 误删）；锁丢失经 `AbortSignal` 终止在跑的测试子进程并转人工（#38）。
+- [x] **锁路径加 workspace 哈希**：`locks/<taskId>-<workspaceHash>.lock`，不同工作区复用同名 taskId 不再误判并发（#39）。
+- [x] **baseFiles 冻结快照 + 副本隔离**：交给 Step 的 `pipelineState` 为冻结浅快照，`baseFiles` 为副本；越界写 fail-fast（#40）。
+- [x] **类型只读化**：`ReviewState` 5 个数组 + `PipelineState.finalFiles` 只读；清理重复 `WriterDelta` 定义（#41）。
+- [x] **心跳韧性**：`EPERM` / `EBUSY` / `EACCES` 连续 3 次才判锁丢失，消除 Windows 下 AV / 索引器持句柄导致的误报（#42）。
+- [x] **终态恢复文案**：终态 `task_id` 重跑返回「已结束」提示并恢复 `rollback_available`，不再报 `pipeline 实现缺陷`（#45）。
 
 ### 2. MVP-2：增量可信（规划中 · 1/9）
 > 2.0.0 engine 重构已完成；本阶段从 2.0.0 干净格式起步。
@@ -97,9 +105,9 @@
 - [ ] 本地模型接入：通过 DSH Custom model API 将 `writerModel`/`reviewerModel` 指向本地模型。**透传代码已具备（可配置使用），README 已含示例；真实本地模型环境验证待补。** 注意：本地小模型能力弱于云端，fail-closed 转人工会更频繁，属预期行为。
 
 ### 4b. 已知限制 / 建议优先（3 项待处理）
-- [x] **并发控制**（**2.0.0 已实现**）：`stateDir/locks/{sanitizedTaskId}.lock`，`O_EXCL` 获取；冲突 fail-closed。锁 mtime 超过 10 分钟视为残留并允许覆盖。**已知限制：锁路径不含 workspace 哈希，同 stateDir 下不同工作区复用同名 taskId 会误判并发。**
-- [ ] **对象只读 lint**：`mergeAndRebuild` 只做浅拷贝；当前无 lint 规则捕获 `runner`/`baseFiles` 内部状态修改，测试只能断言顶层重建。
-- [x] **无标记文件的测试命令回退**（**2.0.0 已修复**）：`sniffTestCommand` 先探测主流语言标记文件；无标记时按根级 `test_*.py` / `*_test.py` 推断 `pytest`，或按 `test.js` 推断 `node test.js`；仍无法确定时抛出明确错误「DACW 无法自动探测测试命令，且工作区无 package.json，请人工指定测试命令」，不再盲目回退 `npm run test`。**影响：MVP-1 测试门禁的提示清晰度（已闭环）。**
+> 已闭环项（不再列入）：**并发控制**（2.0.0 实现，2.0.2 补 workspace 哈希，见 §1c）、**无标记文件的测试命令回退**（2.0.0 fail-closed 修复）。
+
+- [ ] **对象只读 lint**：`mergeAndRebuild` 只做浅拷贝；当前无 lint 规则捕获 `runner`/`baseFiles` 内部状态修改，测试只能断言顶层重建。（2.0.2 已加 `Object.freeze` 快照 + `readonly` 类型，运行时深层仍无自动拦截）
 - [ ] **写手增量协议遵守率**：真实模型两轮均输出旧版全量格式（“基线替换”），未按增量协议（未提及文件逐字节保留）。全新建文件场景无影响，改已有文件场景会全量替换、丢失未提及文件。需评估是提示词问题还是模型能力问题。**影响：MVP-2 增量可信与 §2 第 4 项。**
 - [ ] **已有项目复用工作区**：当前不支持直接以已有项目根为工作区（默认被安全闸门拒绝）；需在项目下建空子目录，并自行处理依赖/工具链指向。README 已补用法说明，但子目录不继承外层依赖这一摩擦短期不改。**影响：上手体验与文档。**
 
@@ -121,7 +129,7 @@
 ---
 
 ## 🎯 最小可交付版本（MVP）
-1. **MVP-1**：插件可安装，默认独立工作区+白名单+秘密管控+测试门禁+人工合入，最小摘要+人话提示+路由可见，基础审计日志，回滚（人工触发）。本地模型接入：**透传已支持，README 已含配置示例，真实环境验证待补。** 已知限制见 §4b（测试命令探测已于 2.0.0 fail-closed 闭环；其余待处理）。
+1. **MVP-1**：插件可安装，默认独立工作区+白名单+秘密管控+测试门禁+人工合入，最小摘要+人话提示+路由可见，基础审计日志，回滚（人工触发）。本地模型接入：**透传已支持，README 已含配置示例，真实环境验证待补。** 已知限制见 §4b（测试命令探测已于 2.0.0 fail-closed 闭环，已从 §4b 移除；当前仅剩 3 项待处理）。
 2. **MVP-2**：增量协议与合并（已落地；真实模型遵守率见 §4b），局部精准替换，基线快照，增量应用校验，半应用保护，结果哈希，精细回滚，增量摘要，智能报错切片。
 
 > **一句话优先级**：先做“默认安心闭环（MVP-1）”，再做“增量可信（MVP-2）”，然后做“一屏可见 + 数据边界可见”，最后加可选加强。功能上做不到的不写；安全边界必须写清。
