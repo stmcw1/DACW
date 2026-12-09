@@ -3367,4 +3367,49 @@ await ta('2.0.2-17 心跳韧性：uuid 不匹配立即判定丢失（不计数�
     }
 });
 
+// ===== 2.0.2 终态恢复：文案 + rollback_available + 锁释放 =====
+
+await ta('2.0.2-18 终态恢复：文案改为「已结束」、rollback_available 正确、锁已释放', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'dacw-terminal-'));
+    const ws = path.join(base, 'ws');
+    const stateDir = path.join(base, 'state');
+    await fs.mkdir(ws, { recursive: true });
+    const seedTerminal = async (taskId, rollbackPoint) => {
+        const sm = new StateManager(stateDir, taskId, ws);
+        await sm.init('task');
+        await sm.update((s) => {
+            s.currentState = 'NEED_HUMAN';
+            s.status = 'NEED_HUMAN';
+            s.phase = 'terminal';
+            s.rollbackPoint = rollbackPoint;
+        });
+    };
+    const listLocks = async () => {
+        try { return await fs.readdir(path.join(stateDir, 'locks')); } catch { return []; }
+    };
+    const noChat = { chat: async () => { throw new Error('终态不应调用模型'); }, log: () => { } };
+    try {
+        // 用例 1：rollbackPoint 非空 → 应报「回滚可用」
+        await seedTerminal('term-a', { mode: 'workspace', ref: 'deadbeef', capturedAt: new Date().toISOString() });
+        const r1 = await engine.apply(noChat, { stateDir })('term-a', ws, 'task');
+        assert.equal(r1.status, 'NEED_HUMAN');
+        assert.equal(r1.success, false);
+        assert.match(r1.message, /已结束/, r1.message);
+        assert.match(r1.message, /请使用新的 task_id 或 workspace/, r1.message);
+        assert.equal(r1.message.includes('pipeline 实现缺陷'), false, r1.message);
+        assert.equal(r1.rollbackPointCaptured, true);
+        assert.deepEqual(await listLocks(), [], '终态路径不得早退：锁必须已释放');
+
+        // 用例 2：rollbackPoint 为空 → rollback_available=false，文案仍为「已结束」
+        await seedTerminal('term-b', null);
+        const r2 = await engine.apply(noChat, { stateDir })('term-b', ws, 'task');
+        assert.match(r2.message, /已结束/, r2.message);
+        assert.equal(r2.message.includes('pipeline 实现缺陷'), false, r2.message);
+        assert.equal(r2.rollbackPointCaptured, false);
+        assert.deepEqual(await listLocks(), [], '终态路径不得早退：锁必须已释放');
+    } finally {
+        await fs.rm(base, { recursive: true, force: true });
+    }
+});
+
 console.log(`\n结果：${pass} 通过，${fail} 失败`);process.exit(fail > 0 ? 1 : 0);

@@ -739,6 +739,11 @@ async function runWorkflow(context: DSHContext, rawTaskId: string, workspaceDir:
     } as RunContext;
     run.host = makeHost(context, options, taskPrompt, STATE_DIR, run);
     const files = () => run.pipeline.finalFiles ?? Array.from(run.pipeline.baseFiles.keys());
+    if (run.state.currentState === 'NEED_HUMAN') {
+        run.pipeline.success = false;
+        run.pipeline.resultMessage = `任务 ${rawTaskId} 已结束（终态 NEED_HUMAN），如需重跑请使用新的 task_id 或 workspace`;
+        run.pipeline.rollbackPointCaptured = Boolean(run.state.rollbackPoint);
+    }
     try {
         await runStateMachine(run);
         return {
