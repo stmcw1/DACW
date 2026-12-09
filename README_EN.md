@@ -57,9 +57,11 @@ node selftest.mjs                           # regression self-test
 npm pack --pack-destination ../dacw-pack    # produce the install artifact
 ```
 
-In the DSH plugin manager run `install_bundle` with the tarball's absolute path prefixed by `file:` (e.g. `file:/absolute/path/to/stmcw1-dacw-2.0.0.tgz`). Installation inserts Host row `dacw` (bundle package `@stmcw1/dacw`) into the profile. **Do not install with a directory path** — it bypasses the `files` whitelist and ships sources, tests and build scripts into the profile.
+In the DSH plugin manager run `install_bundle` with the tarball's absolute path prefixed by `file:` (e.g. `file:/absolute/path/to/stmcw1-dacw-2.0.2.tgz`). Installation inserts Host row `dacw` (bundle package `@stmcw1/dacw`) into the profile. **Do not install with a directory path** — it bypasses the `files` whitelist and ships sources, tests and build scripts into the profile.
 
 Upgrade: edit sources → `node build.mjs` → `npm pack` → `remove_bundle` → `install_bundle` the same tarball → restart the Harness.
+
+> **Upgrade trap**: `remove_bundle` leaves `- id: dacw` / `disabled: true` in the profile's `cordis.patch.yml`, and `install_bundle` **only replaces the package — it does not clear that row**. If the plugin is "installed but not loading" after an upgrade (the `dacw_run` / `dacw_rollback` tools are missing), delete those two lines or set `disabled: false`, then restart the Harness.
 
 ## Usage
 

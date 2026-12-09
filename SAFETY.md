@@ -21,8 +21,9 @@ DACW 的执行顺序（2.0.0 由 10 Step 状态机编排）是「写手产出变
 - **state version 2**：`WorkflowState.version: 2`。`load()` 遇到 1.x state（version ≠ 2）直接报错，不迁移；旧任务无法回滚，必须用 2.0.0 重新运行。
 - **损坏与崩溃恢复**：`corruptionFlags` 非空、或启动时发现 `phase: 'running'` 的残留 state，直接转 `NEED_HUMAN`，不重跑任何 Step。
 - **持久化边界**：只持久化 `writtenFiles` 等恢复所需字段；`finalFiles` / `runner` / `sandboxPlan` / `rollbackPointCaptured` / `sandboxDisabledByConsent` / `resultMessage` / `success` 与 transient 快照字段不落盘。
-- **跨进程锁**：`stateDir/locks/{sanitizedTaskId}.lock`，`O_EXCL` 获取；冲突 fail-closed。锁 mtime 超过 10 分钟视为残留并允许覆盖；进程强杀/`unlink` 失败可能留下锁文件，期间同任务会 fail-closed。
-- **锁粒度限制**：锁路径只用 taskId；同一 `stateDir` 下不同工作区复用同名 taskId 会误判并发。
+- **跨进程锁**：`stateDir/locks/<taskId>-<workspaceHash>.lock`，单行 JSON（`uuid` / `pid` / `createdAt` / `heartbeatAt`），以 `fs.openSync(..., 'wx')`（`O_EXCL`）获取；冲突 fail-closed。持有期间每 `ttl/4` 心跳一次（临时文件 + rename 原子续期）；`release()` 先比对 UUID 再删除（防误删他人锁）。仅当 `now - heartbeatAt > ttl`（默认 10 分钟）才视为残留，以 rename 摘除后重试。
+- **锁语义分层**：同一 Harness 进程内，同 workspace 的任务经 `workspaceLocks` 串行排队，不报并发冲突；fail-closed 冲突只发生在跨进程（两个 Harness 实例 / CLI + UI）。锁路径含 workspace 哈希，不同工作区复用同名 taskId 互不阻塞。
+- **心跳误判容忍**：瞬时 IO 冲突（`EPERM` / `EBUSY` / `EACCES`）计入连续失败，默认 3 次才判锁丢失；`ENOENT` / uuid 不匹配 / 解析失败仍立即 fail-closed。锁丢失经 `AbortSignal` 终止在跑的测试子进程并转人工。
 - **旁路事件**：`emitTransition` 的订阅者异常被捕获并忽略，不参与 success / resultMessage 判定。
 - **测试命令探测 fail-closed**：运行机按 `package.json` / 项目标记 / `test_*.py` / `*_test.py` / `test.js` / `.sln`·`.csproj` 选择命令；无法确定时返回 `TEST_FAILED` 并给出明确提示，不回退 `npm run test`。
 
@@ -74,7 +75,7 @@ docker 模式的容器约束：`--network none`（无网络）、只读根文件
 - 工作区每轮被重置为非地基文件集，这是设计上的破坏性行为；`workspacePolicy: "allow"` 会跳过空目录/标记检查。
 - 状态文件默认落在 `os.tmpdir()/dacw-state`，包含任务描述、测试输出与审查文本，不自动清理；启动时若发现 `phase: 'running'` 的残留 state 会直接转 `NEED_HUMAN`（不重跑）；1.x state 直接拒绝。
 - **审计证据的局限：** 本地日志可被本地用户修改，不构成防篡改证据；状态文件（含 `secretScanHits`、`reviewExcluded`、`rollback` 等审计字段）使用确定性 SHA-256 校验，防意外损坏，不防同账号本地用户重算。需要对抗性证据时，应导出并外部存证。
-- **并发限制：** 同一工作区的任务在进程内串行执行（`workspaceLocks`），并增加了 `stateDir/locks/{taskId}.lock` 的 `O_EXCL` 跨进程锁；冲突时 fail-closed。锁 mtime 超过 10 分钟视为宿主机异常残留并允许覆盖。锁路径不含 workspace 哈希，同 `stateDir` 下不同工作区复用同名 `taskId` 会误判并发。
+- **并发限制：** 同一工作区的任务在进程内串行执行（`workspaceLocks`），并增加了 `stateDir/locks/<taskId>-<workspaceHash>.lock` 的跨进程锁（单行 JSON + 心跳续期）。跨进程冲突时 fail-closed；`now - heartbeatAt` 超过 10 分钟视为宿主机异常残留并允许覆盖；瞬时 IO 冲突连续 3 次才判锁丢失。锁路径含 workspace 哈希，同 `stateDir` 下不同工作区复用同名 `taskId` 不再互相阻塞。
 - **回滚恢复范围：** 回滚恢复文件内容，不保证文件权限、时间戳、扩展属性（macOS xattr）与回滚点完全一致。需要精确恢复请使用 git（git 工作区 DACW 只提供指令，不执行）。
 - **回滚授权：** git 工作区回滚只生成指令、不修改文件。非 git 工作区回滚有破坏性，执行前需交互确认（DSH `userQuestions`）；宿主无交互能力时需设置 `DACW_ROLLBACK_TOKEN` 环境变量（非空即视为运维显式授权）。该机制防误触发，不构成对具备 shell 能力的主 Agent 的对抗性防线。
 - **回滚交互失败：** 宿主提供 `userQuestions` 但调用失败（如 UI 断开、超时）时，DACW 拒绝回滚而非降级到 `DACW_ROLLBACK_TOKEN`——交互能力存在但不可用视为宿主状态异常，优先 fail-closed。仅当宿主完全未提供 `userQuestions` 时，才使用 `DACW_ROLLBACK_TOKEN` 授权路径。
